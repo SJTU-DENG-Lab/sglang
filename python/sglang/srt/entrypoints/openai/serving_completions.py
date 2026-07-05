@@ -230,6 +230,13 @@ class OpenAIServingCompletion(OpenAIServingBase):
         completion_tokens = {}
         reasoning_tokens = {}
         cached_tokens = {}
+        nfe = {}
+        dllm_prefill_steps = {}
+        dllm_decode_steps = {}
+        dllm_prefill_output_tokens = {}
+        dllm_decode_output_tokens = {}
+        prefill_time_s = {}
+        decode_time_s = {}
         hidden_states = {}
         routed_experts = {}
         cached_tokens_details = {}
@@ -255,6 +262,23 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     "reasoning_tokens", 0
                 )
                 cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
+                nfe[index] = content["meta_info"].get("nfe", 0)
+                dllm_prefill_steps[index] = content["meta_info"].get(
+                    "dllm_prefill_steps", 0
+                )
+                dllm_decode_steps[index] = content["meta_info"].get(
+                    "dllm_decode_steps", 0
+                )
+                dllm_prefill_output_tokens[index] = content["meta_info"].get(
+                    "dllm_prefill_output_tokens", 0
+                )
+                dllm_decode_output_tokens[index] = content["meta_info"].get(
+                    "dllm_decode_output_tokens", 0
+                )
+                prefill_time_s[index] = content["meta_info"].get(
+                    "prefill_time_s", 0.0
+                )
+                decode_time_s[index] = content["meta_info"].get("decode_time_s", 0.0)
                 hidden_states[index] = content["meta_info"].get("hidden_states", None)
                 routed_experts[index] = content["meta_info"].get("routed_experts", None)
                 cached_tokens_details[index] = content["meta_info"].get(
@@ -362,6 +386,35 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         prompt_tokens=prompt_tokens.get(index, 0),
                         completion_tokens=completion_tokens.get(index, 0),
                         reasoning_tokens=reasoning_tokens.get(index, 0),
+                        nfe=nfe.get(index) or None,
+                        dllm_prefill_steps=dllm_prefill_steps.get(index) or None,
+                        dllm_decode_steps=dllm_decode_steps.get(index) or None,
+                        dllm_prefill_output_tokens=dllm_prefill_output_tokens.get(index)
+                        or None,
+                        dllm_decode_output_tokens=dllm_decode_output_tokens.get(index)
+                        or None,
+                        prefill_time_s=prefill_time_s.get(index) or None,
+                        decode_time_s=decode_time_s.get(index) or None,
+                        e2e_time_s=(
+                            prefill_time_s.get(index, 0.0)
+                            + decode_time_s.get(index, 0.0)
+                            if nfe.get(index)
+                            else None
+                        ),
+                        tpf=content["meta_info"].get("tpf"),
+                        decode_tps=content["meta_info"].get("decode_tps"),
+                        e2e_tps=content["meta_info"].get("e2e_tps"),
+                        aggregate_decode_tps=content["meta_info"].get(
+                            "aggregate_decode_tps"
+                        ),
+                        avg_decode_tps=content["meta_info"].get("avg_decode_tps"),
+                        aggregate_e2e_tps=content["meta_info"].get(
+                            "aggregate_e2e_tps"
+                        ),
+                        avg_e2e_tps=content["meta_info"].get("avg_e2e_tps"),
+                        dllm_time_semantics=content["meta_info"].get(
+                            "dllm_time_semantics"
+                        ),
                     )
 
                 yield f"data: {chunk.model_dump_json()}\n\n"
@@ -428,6 +481,13 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     cached_tokens=cached_tokens,
                     n_choices=request.n,
                     enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                    nfe=nfe,
+                    dllm_prefill_steps=dllm_prefill_steps,
+                    dllm_decode_steps=dllm_decode_steps,
+                    dllm_prefill_output_tokens=dllm_prefill_output_tokens,
+                    dllm_decode_output_tokens=dllm_decode_output_tokens,
+                    prefill_time_s=prefill_time_s,
+                    decode_time_s=decode_time_s,
                 )
                 final_usage_chunk = CompletionStreamResponse(
                     id=content["meta_info"]["id"],

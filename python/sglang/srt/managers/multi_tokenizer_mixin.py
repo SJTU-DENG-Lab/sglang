@@ -178,6 +178,25 @@ def _handle_output_by_index(output, i):
             completion_tokens=_extract_field_by_index(output, "completion_tokens", i),
             reasoning_tokens=_extract_field_by_index(output, "reasoning_tokens", i),
             cached_tokens=_extract_field_by_index(output, "cached_tokens", i),
+            dllm_forward_steps=_extract_field_by_index(
+                output, "dllm_forward_steps", i
+            ),
+            dllm_prefill_steps=_extract_field_by_index(
+                output, "dllm_prefill_steps", i
+            ),
+            dllm_decode_steps=_extract_field_by_index(output, "dllm_decode_steps", i),
+            dllm_prefill_output_tokens=_extract_field_by_index(
+                output, "dllm_prefill_output_tokens", i
+            ),
+            dllm_decode_output_tokens=_extract_field_by_index(
+                output, "dllm_decode_output_tokens", i
+            ),
+            dllm_prefill_time_s=_extract_field_by_index(
+                output, "dllm_prefill_time_s", i
+            ),
+            dllm_decode_time_s=_extract_field_by_index(
+                output, "dllm_decode_time_s", i
+            ),
             cached_tokens_details=_extract_field_by_index(
                 output, "cached_tokens_details", i
             ),
@@ -271,6 +290,25 @@ def _handle_output_by_index(output, i):
             completion_tokens=_extract_field_by_index(output, "completion_tokens", i),
             reasoning_tokens=_extract_field_by_index(output, "reasoning_tokens", i),
             cached_tokens=_extract_field_by_index(output, "cached_tokens", i),
+            dllm_forward_steps=_extract_field_by_index(
+                output, "dllm_forward_steps", i
+            ),
+            dllm_prefill_steps=_extract_field_by_index(
+                output, "dllm_prefill_steps", i
+            ),
+            dllm_decode_steps=_extract_field_by_index(output, "dllm_decode_steps", i),
+            dllm_prefill_output_tokens=_extract_field_by_index(
+                output, "dllm_prefill_output_tokens", i
+            ),
+            dllm_decode_output_tokens=_extract_field_by_index(
+                output, "dllm_decode_output_tokens", i
+            ),
+            dllm_prefill_time_s=_extract_field_by_index(
+                output, "dllm_prefill_time_s", i
+            ),
+            dllm_decode_time_s=_extract_field_by_index(
+                output, "dllm_decode_time_s", i
+            ),
             cached_tokens_details=_extract_field_by_index(
                 output, "cached_tokens_details", i
             ),

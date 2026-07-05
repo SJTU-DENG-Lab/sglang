@@ -1919,6 +1919,54 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         "cached_tokens": recv_obj.cached_tokens[i],
                     }
                 )
+                dllm_forward_steps = recv_obj.dllm_forward_steps[i]
+                if dllm_forward_steps:
+                    dllm_prefill_time_s = recv_obj.dllm_prefill_time_s[i]
+                    dllm_decode_time_s = recv_obj.dllm_decode_time_s[i]
+                    dllm_total_time_s = dllm_prefill_time_s + dllm_decode_time_s
+                    dllm_completion_tokens = recv_obj.completion_tokens[i]
+                    dllm_prefill_output_tokens = recv_obj.dllm_prefill_output_tokens[i]
+                    dllm_decode_output_tokens = recv_obj.dllm_decode_output_tokens[i]
+                    dllm_decode_steps = recv_obj.dllm_decode_steps[i]
+                    meta_info.update(
+                        {
+                            "nfe": dllm_forward_steps,
+                            "num_forward_steps": dllm_forward_steps,
+                            "dllm_forward_steps": dllm_forward_steps,
+                            "dllm_prefill_steps": recv_obj.dllm_prefill_steps[i],
+                            "dllm_decode_steps": dllm_decode_steps,
+                            "dllm_prefill_output_tokens": dllm_prefill_output_tokens,
+                            "dllm_decode_output_tokens": dllm_decode_output_tokens,
+                            "prefill_time_s": dllm_prefill_time_s,
+                            "decode_time_s": dllm_decode_time_s,
+                            "e2e_time_s": dllm_total_time_s,
+                            "dllm_time_semantics": "server_wall_time_s",
+                            "tpf": (
+                                dllm_completion_tokens / dllm_forward_steps
+                                if dllm_forward_steps > 0
+                                else None
+                            ),
+                            "decode_tpf": (
+                                dllm_decode_output_tokens / dllm_decode_steps
+                                if dllm_decode_steps > 0
+                                else None
+                            ),
+                            "decode_tps": (
+                                dllm_decode_output_tokens / dllm_decode_time_s
+                                if dllm_decode_time_s > 0
+                                else None
+                            ),
+                            "e2e_tps": (
+                                dllm_completion_tokens / dllm_total_time_s
+                                if dllm_total_time_s > 0
+                                else None
+                            ),
+                        }
+                    )
+                    meta_info["aggregate_decode_tps"] = meta_info["decode_tps"]
+                    meta_info["avg_decode_tps"] = meta_info["decode_tps"]
+                    meta_info["aggregate_e2e_tps"] = meta_info["e2e_tps"]
+                    meta_info["avg_e2e_tps"] = meta_info["e2e_tps"]
                 # Add detailed cache breakdown if available
                 if (
                     hasattr(recv_obj, "cached_tokens_details")

@@ -80,6 +80,8 @@ class GenerationBatchResult:
 
     # metrics
     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None
+    dllm_forward_steps: Optional[int] = None
+    dllm_batch_time_s: Optional[float] = None
 
     # Forward pass metrics (FPM) — GPU-accurate timing via CUDA events
     fpm_start_event: Optional[torch.cuda.Event] = None

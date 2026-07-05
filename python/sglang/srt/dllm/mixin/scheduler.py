@@ -69,6 +69,8 @@ class SchedulerDllmMixin:
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
+        self._record_dllm_batch_metrics(batch, result)
+
         if result.next_token_ids:
             self.token_to_kv_pool_allocator.free_group_begin()
 
@@ -79,6 +81,11 @@ class SchedulerDllmMixin:
                 new_tokens = len(next_token_ids)
                 if new_tokens == 0:
                     continue
+
+                if req.is_dllm_prefill():
+                    req.dllm_prefill_output_tokens += new_tokens
+                else:
+                    req.dllm_decode_output_tokens += new_tokens
 
                 req.full_untruncated_fill_ids[
                     req.extend_range.end - new_tokens : req.extend_range.end
@@ -102,6 +109,30 @@ class SchedulerDllmMixin:
             can_run_cuda_graph=can_run_cuda_graph,
             dp_cooperation_info=batch.dp_cooperation_info,
         )
+
+    def _record_dllm_batch_metrics(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ) -> None:
+        num_forward_steps = getattr(result, "dllm_forward_steps", None)
+        batch_time_s = getattr(result, "dllm_batch_time_s", None)
+        if num_forward_steps is None and batch_time_s is None:
+            return
+
+        num_forward_steps = int(num_forward_steps or 0)
+        batch_time_s = float(batch_time_s or 0.0)
+        for req in batch.reqs:
+            if not req.is_dllm():
+                continue
+
+            req.dllm_forward_steps += num_forward_steps
+            if req.is_dllm_prefill():
+                req.dllm_prefill_steps += num_forward_steps
+                req.dllm_prefill_time_s += batch_time_s
+            else:
+                req.dllm_decode_steps += num_forward_steps
+                req.dllm_decode_time_s += batch_time_s
 
     def _fetch_waiting_reqs(self: Scheduler):
         # Calculate how many requests can be added to DLLM manager

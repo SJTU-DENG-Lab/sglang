@@ -270,6 +270,13 @@ class _GenerationStreamAccumulator:
     reasoning_tokens: list = field(default_factory=list)
     completion_tokens: list = field(default_factory=list)
     cached_tokens: list = field(default_factory=list)
+    dllm_forward_steps: list = field(default_factory=list)
+    dllm_prefill_steps: list = field(default_factory=list)
+    dllm_decode_steps: list = field(default_factory=list)
+    dllm_prefill_output_tokens: list = field(default_factory=list)
+    dllm_decode_output_tokens: list = field(default_factory=list)
+    dllm_prefill_time_s: list = field(default_factory=list)
+    dllm_decode_time_s: list = field(default_factory=list)
     cached_tokens_details: list = field(
         default_factory=list
     )  # Detailed breakdown by cache source
@@ -379,6 +386,16 @@ class _GenerationStreamAccumulator:
         self.reasoning_tokens.append(req.reasoning_tokens)
         self.completion_tokens.append(len(output_ids_))
         self.cached_tokens.append(req.cached_tokens)
+        self.dllm_forward_steps.append(getattr(req, "dllm_forward_steps", 0))
+        self.dllm_prefill_steps.append(getattr(req, "dllm_prefill_steps", 0))
+        self.dllm_decode_steps.append(getattr(req, "dllm_decode_steps", 0))
+        raw_prefill_output_tokens = getattr(req, "dllm_prefill_output_tokens", 0)
+        kept_prefill_output_tokens = min(raw_prefill_output_tokens, len(output_ids_))
+        kept_decode_output_tokens = max(len(output_ids_) - kept_prefill_output_tokens, 0)
+        self.dllm_prefill_output_tokens.append(kept_prefill_output_tokens)
+        self.dllm_decode_output_tokens.append(kept_decode_output_tokens)
+        self.dllm_prefill_time_s.append(getattr(req, "dllm_prefill_time_s", 0.0))
+        self.dllm_decode_time_s.append(getattr(req, "dllm_decode_time_s", 0.0))
 
         # Collect detailed cache breakdown if available
         self.cached_tokens_details.append(self.get_cached_tokens_details(req))
@@ -542,6 +559,13 @@ class _GenerationStreamAccumulator:
             reasoning_tokens=self.reasoning_tokens,
             completion_tokens=self.completion_tokens,
             cached_tokens=self.cached_tokens,
+            dllm_forward_steps=self.dllm_forward_steps,
+            dllm_prefill_steps=self.dllm_prefill_steps,
+            dllm_decode_steps=self.dllm_decode_steps,
+            dllm_prefill_output_tokens=self.dllm_prefill_output_tokens,
+            dllm_decode_output_tokens=self.dllm_decode_output_tokens,
+            dllm_prefill_time_s=self.dllm_prefill_time_s,
+            dllm_decode_time_s=self.dllm_decode_time_s,
             cached_tokens_details=self.cached_tokens_details,
             image_tokens=self.image_tokens,
             audio_tokens=self.audio_tokens,

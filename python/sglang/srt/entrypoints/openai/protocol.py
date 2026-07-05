@@ -200,6 +200,51 @@ class UsageInfo(BaseModel):
     # Used to return cached tokens info when --enable-cache-report is set
     prompt_tokens_details: Optional[PromptTokensDetails] = None
     reasoning_tokens: Optional[int] = 0
+    nfe: Optional[int] = None
+    num_forward_steps: Optional[int] = None
+    dllm_prefill_steps: Optional[int] = None
+    dllm_decode_steps: Optional[int] = None
+    dllm_prefill_output_tokens: Optional[int] = None
+    dllm_decode_output_tokens: Optional[int] = None
+    prefill_time_s: Optional[float] = None
+    decode_time_s: Optional[float] = None
+    e2e_time_s: Optional[float] = None
+    tpf: Optional[float] = None
+    decode_tpf: Optional[float] = None
+    decode_tps: Optional[float] = None
+    e2e_tps: Optional[float] = None
+    aggregate_decode_tps: Optional[float] = None
+    avg_decode_tps: Optional[float] = None
+    aggregate_e2e_tps: Optional[float] = None
+    avg_e2e_tps: Optional[float] = None
+    dllm_time_semantics: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        for key in (
+            "nfe",
+            "num_forward_steps",
+            "dllm_prefill_steps",
+            "dllm_decode_steps",
+            "dllm_prefill_output_tokens",
+            "dllm_decode_output_tokens",
+            "prefill_time_s",
+            "decode_time_s",
+            "e2e_time_s",
+            "tpf",
+            "decode_tpf",
+            "decode_tps",
+            "e2e_tps",
+            "aggregate_decode_tps",
+            "avg_decode_tps",
+            "aggregate_e2e_tps",
+            "avg_e2e_tps",
+            "dllm_time_semantics",
+        ):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class StreamOptions(BaseModel):

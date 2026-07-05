@@ -22,6 +22,13 @@ class ReqDllmMixin:
         self.dllm_phase: Optional[DllmReqPhase] = None
         self.dllm_block_offset = 0
         self.dllm_config = dllm_config
+        self.dllm_forward_steps = 0
+        self.dllm_prefill_time_s = 0.0
+        self.dllm_decode_time_s = 0.0
+        self.dllm_prefill_steps = 0
+        self.dllm_decode_steps = 0
+        self.dllm_prefill_output_tokens = 0
+        self.dllm_decode_output_tokens = 0
 
         if self.dllm_config is not None:
             if len(self.origin_input_ids) < self.dllm_config.block_size:

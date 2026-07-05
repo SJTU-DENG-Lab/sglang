@@ -1210,6 +1210,13 @@ def _fill_padded_rows(
     )
 
 
+def _supports_flashinfer_deepseek_topk(device: torch.device) -> bool:
+    if not _is_cuda:
+        return False
+    major, _ = torch.cuda.get_device_capability(device)
+    return major >= 9
+
+
 def _eplb_remap_enabled() -> bool:
     # A real logical->physical mapping only exists when EPLB is enabled, the
     # initial expert placement is non-trivial, or there are redundant physical
@@ -1363,6 +1370,7 @@ def biased_grouped_topk_gpu(
     if (
         _is_cuda
         and fused_topk_deepseek is not None
+        and _supports_flashinfer_deepseek_topk(gating_output.device)
         and is_power_of_two(num_experts)
         # flashinfer constraints (applied to routed experts only)
         and topk_routed <= 8

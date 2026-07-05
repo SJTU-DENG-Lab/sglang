@@ -1210,6 +1210,13 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     reasoning_tokens: List[int]
     completion_tokens: List[int]
     cached_tokens: List[int]
+    dllm_forward_steps: List[int]
+    dllm_prefill_steps: List[int]
+    dllm_decode_steps: List[int]
+    dllm_prefill_output_tokens: List[int]
+    dllm_decode_output_tokens: List[int]
+    dllm_prefill_time_s: List[float]
+    dllm_decode_time_s: List[float]
 
     # Logprobs
     input_token_logprobs_val: TokenLogprobValues
@@ -1286,6 +1293,13 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     completion_tokens: List[int]
     reasoning_tokens: List[int]
     cached_tokens: List[int]
+    dllm_forward_steps: List[int]
+    dllm_prefill_steps: List[int]
+    dllm_decode_steps: List[int]
+    dllm_prefill_output_tokens: List[int]
+    dllm_decode_output_tokens: List[int]
+    dllm_prefill_time_s: List[float]
+    dllm_decode_time_s: List[float]
 
     # Logprobs
     input_token_logprobs_val: TokenLogprobValues

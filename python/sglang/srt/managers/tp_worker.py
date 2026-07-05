@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -470,13 +471,25 @@ class TpModelWorker(BaseTpWorker):
     def _forward_batch_generation_dllm(
         self, forward_batch: ForwardBatch
     ) -> GenerationBatchResult:
-        logits_output, next_token_ids, can_run_cuda_graph = self.dllm_algorithm.run(
-            self.model_runner, forward_batch
-        )
+        start_time = time.perf_counter()
+        dllm_result = self.dllm_algorithm.run(self.model_runner, forward_batch)
+        batch_time_s = time.perf_counter() - start_time
+        if len(dllm_result) == 3:
+            logits_output, next_token_ids, can_run_cuda_graph = dllm_result
+            num_forward_steps = 1
+        else:
+            (
+                logits_output,
+                next_token_ids,
+                can_run_cuda_graph,
+                num_forward_steps,
+            ) = dllm_result
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=next_token_ids,
             can_run_cuda_graph=can_run_cuda_graph,
+            dllm_forward_steps=num_forward_steps,
+            dllm_batch_time_s=batch_time_s,
         )
 
     def forward_batch_generation(

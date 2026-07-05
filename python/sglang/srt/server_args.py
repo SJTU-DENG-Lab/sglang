@@ -6485,7 +6485,17 @@ class ServerArgs:
                 )
                 self.attention_backend = "ascend"
         elif self.cuda_graph_config.decode.backend != Backend.DISABLED:
-            if self.attention_backend != "flashinfer":
+            allow_triton_with_cuda_graph = (
+                os.getenv("SGLANG_DLLM_ALLOW_TRITON_WITH_CUDA_GRAPH", "0").lower()
+                in ("1", "true", "yes", "on")
+            )
+            if allow_triton_with_cuda_graph and self.attention_backend == "triton":
+                logger.warning(
+                    "Keeping triton attention backend for diffusion LLM inference "
+                    "with cuda graph because SGLANG_DLLM_ALLOW_TRITON_WITH_CUDA_GRAPH is set. "
+                    "This is experimental on CUDA."
+                )
+            elif self.attention_backend != "flashinfer":
                 logger.warning(
                     "Attention backend is set to flashinfer because of enabling cuda graph in diffusion LLM inference"
                 )

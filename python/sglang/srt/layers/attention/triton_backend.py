@@ -11,6 +11,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.distributed.parallel_state import get_dcp_group
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.triton_ops.kv_indices import (
@@ -155,6 +156,7 @@ class TritonAttnBackend(AttentionBackend):
         self._translate_kv_loc = getattr(
             self.token_to_kv_pool_allocator, "translate_kv_loc", None
         )
+        self.dllm_config = DllmConfig.from_server_args(model_runner.server_args)
         self.num_draft_tokens = model_runner.server_args.speculative_num_draft_tokens
         self.speculative_num_steps = model_runner.server_args.speculative_num_steps
         self.topk = model_runner.server_args.speculative_eagle_topk or 0
@@ -536,6 +538,64 @@ class TritonAttnBackend(AttentionBackend):
             bs, kv_lens, req_pool_indices, self.cuda_graph_kv_indices
         )
         return qo_indptr, kv_indptr, num_tokens_per_bs
+
+    def _update_dllm_extend_buffers(
+        self,
+        bs: int,
+        seq_lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+    ):
+        """Fill cuda-graph buffers for diffusion LLM block extend mode."""
+        if self.dllm_config is None:
+            raise ValueError("DLLM_EXTEND requires a diffusion LLM config.")
+
+        block_size = self.dllm_config.block_size
+        seq_lens = seq_lens[:bs]
+        req_pool_indices = req_pool_indices[:bs]
+
+        qo_indptr = self.qo_indptr[: bs + 1]
+        qo_indptr[: bs + 1] = torch.arange(
+            0,
+            (1 + bs) * block_size,
+            step=block_size,
+            dtype=torch.int32,
+            device=self.device,
+        )
+
+        prefix_lens = torch.clamp(seq_lens - block_size, min=0)
+        kv_indptr = self._fill_kv_indptr_and_indices(
+            bs, prefix_lens, req_pool_indices, self.cuda_graph_kv_indices
+        )
+
+        window_kv_indptr = self.window_kv_indptr
+        window_kv_indices = None
+        window_num_kv_splits = None
+        window_kv_offsets = None
+        if self.sliding_window_size is not None and self.sliding_window_size > 0:
+            window_kv_indices = self.cuda_graph_window_kv_indices
+            window_num_kv_splits = self.cuda_graph_window_num_kv_splits
+            window_kv_offsets = self.cuda_graph_window_kv_offsets
+            window_kv_indptr, window_kv_indices, _, window_kv_offsets[:bs] = (
+                update_sliding_window_buffer(
+                    self.window_kv_indptr,
+                    self.req_to_token,
+                    self.sliding_window_size,
+                    prefix_lens,
+                    req_pool_indices,
+                    bs,
+                    token_to_kv_pool=self.token_to_kv_pool,
+                    window_kv_indices=window_kv_indices,
+                )
+            )
+
+        return (
+            qo_indptr,
+            kv_indptr,
+            window_kv_indptr,
+            window_kv_indices,
+            window_num_kv_splits,
+            window_kv_offsets,
+        )
 
     def init_forward_metadata_out_graph(
         self,
@@ -1065,6 +1125,27 @@ class TritonAttnBackend(AttentionBackend):
                 swa_out_cache_loc=swa_out_cache_loc,
                 out_cache_loc_full_physical=out_cache_loc_full_physical,
             )
+        elif forward_mode.is_dllm_extend():
+            if self.dllm_config is None:
+                raise ValueError("DLLM_EXTEND requires a diffusion LLM config.")
+            return ForwardMetadata(
+                attn_logits=None,
+                attn_lse=None,
+                max_extend_len=self.dllm_config.block_size,
+                num_kv_splits=None,
+                kv_indptr=self.kv_indptr[: bs + 1],
+                kv_indices=self.cuda_graph_kv_indices,
+                qo_indptr=self.qo_indptr[: bs + 1],
+                custom_mask=None,
+                mask_indptr=None,
+                window_kv_indptr=self.window_kv_indptr[: bs + 1] if swa else None,
+                window_kv_indices=self.cuda_graph_window_kv_indices if swa else None,
+                window_num_kv_splits=(
+                    self.cuda_graph_window_num_kv_splits if swa else None
+                ),
+                window_kv_offsets=self.cuda_graph_window_kv_offsets if swa else None,
+                swa_out_cache_loc=swa_out_cache_loc,
+            )
         elif forward_mode.is_draft_extend_v2():
             return ForwardMetadata(
                 attn_logits=None,
@@ -1128,6 +1209,8 @@ class TritonAttnBackend(AttentionBackend):
             self._update_draft_extend_buffers(
                 bs, seq_lens, req_pool_indices, forward_mode, spec_info
             )
+        elif forward_mode.is_dllm_extend():
+            self._update_dllm_extend_buffers(bs, seq_lens, req_pool_indices)
         else:
             raise ValueError(
                 f"Invalid forward mode: {forward_mode=} for CUDA Graph replay."
