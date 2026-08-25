@@ -10,10 +10,14 @@ from sglang.multimodal_gen.runtime.realtime.states.causal import (
     RealtimeCausalDiTState,
     get_realtime_causal_dit_state,
 )
+from sglang.multimodal_gen.runtime.realtime.states.prompt import (
+    RealtimePromptControlState,
+)
 
 __all__ = [
     "RealtimeCameraControlState",
     "RealtimeCausalDecodeState",
     "RealtimeCausalDiTState",
+    "RealtimePromptControlState",
     "get_realtime_causal_dit_state",
 ]

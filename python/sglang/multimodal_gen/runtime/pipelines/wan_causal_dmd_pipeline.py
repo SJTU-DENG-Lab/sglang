@@ -7,6 +7,12 @@ Wan causal DMD pipeline implementation.
 This module wires the causal DMD denoising stage into the modular pipeline.
 """
 
+from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+    SelfForcingWanT2V480PConfig,
+)
+from sglang.multimodal_gen.configs.sample.wan import (
+    SelfForcingWanT2V480PConfig as SelfForcingWanSamplingParams,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -24,6 +30,9 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 class WanCausalDMDPipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "WanCausalDMDPipeline"
+    is_video_pipeline = True
+    pipeline_config_cls = SelfForcingWanT2V480PConfig
+    sampling_params_cls = SelfForcingWanSamplingParams
 
     _required_config_modules = [
         "text_encoder",

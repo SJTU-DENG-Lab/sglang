@@ -311,3 +311,32 @@ class SelfForcingWanT2V480PConfig(WanT2V480PConfig):
         default_factory=lambda: [1000, 750, 500, 250]
     )
     warp_denoising_step: bool = True
+
+
+@dataclass
+class SelfForcingWanRealtimeConfig(SelfForcingWanT2V480PConfig):
+    """Realtime alias of the Self-Forcing Wan causal DMD config.
+
+    Same numerics as SelfForcingWanT2V480PConfig; exists so the realtime-serving
+    registry can key an adapter on a realtime config class (matching the SANA-WM
+    and LingBot-World pattern) without changing the one-shot causal path.
+    """
+
+    # Both are also per-request overridable via RealtimeVideoGenerationsRequest.
+    realtime_causal_sink_size: int | None = None
+    realtime_causal_kv_cache_num_frames: int | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        # A realtime session decodes chunk by chunk; the encoder is never needed.
+        self.vae_config.load_encoder = False
+        self.vae_config.load_decoder = True
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
+        # A realtime session runs every component on every chunk, so paying an
+        # offload round trip per chunk would dominate the chunk interval.
+        return ModelDeploymentConfig(
+            dit_layerwise_offload_modes=("memory",),
+            keep_resident_min_available_gb=60,
+            keep_resident_components=("dit", "text_encoder", "vae"),
+        )

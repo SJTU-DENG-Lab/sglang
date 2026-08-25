@@ -285,3 +285,27 @@ class Turbo_Wan2_2_I2V_A14B_SamplingParam(Wan2_2_Base_SamplingParams):
 @dataclass
 class SelfForcingWanT2V480PConfig(WanT2V_1_3B_SamplingParams):
     pass
+
+
+@dataclass
+class SelfForcingWanRealtimeSamplingParams(SelfForcingWanT2V480PConfig):
+    # The DMD student is distilled; the causal denoising stage never runs CFG.
+    guidance_scale: float = 1.0
+    # One realtime request is one causal chunk, not a whole video.
+    chunk_size: int | None = None
+    num_frames: int = 9
+    num_inference_steps: int = 4
+
+    def _adjust(self, server_args):
+        super()._adjust(server_args)
+        if self.chunk_size is None:
+            self.chunk_size = max(
+                1,
+                int(
+                    server_args.pipeline_config.dit_config.arch_config.num_frames_per_block
+                ),
+            )
+        self.realtime_chunk_size = self.chunk_size
+        dmd_denoising_steps = server_args.pipeline_config.dmd_denoising_steps
+        if dmd_denoising_steps:
+            self.num_inference_steps = len(dmd_denoising_steps)
