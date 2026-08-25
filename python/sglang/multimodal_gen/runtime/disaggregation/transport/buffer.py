@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 
 import torch
@@ -138,10 +139,7 @@ class TransferTensorBuffer:
         stream: torch.Stream | None = None,
     ) -> torch.Tensor:
         """Read a tensor from the pool slot. Returns a clone on target device."""
-        nbytes = 1
-        for s in shape:
-            nbytes *= s
-        nbytes *= torch.tensor([], dtype=dtype).element_size()
+        nbytes = math.prod(shape) * dtype.itemsize
 
         raw = self._pool[
             handle.offset + byte_offset : handle.offset + byte_offset + nbytes
