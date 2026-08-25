@@ -39,10 +39,16 @@ class RealtimeChunkLatentPreparationStage(LatentPreparationStage):
         device: torch.device | str,
     ) -> LatentPreparationSpec:
         condition_latent = batch.image_latent
-        assert condition_latent is not None, (
-            "Realtime chunk latent preparation requires image_latent. "
-            "Ensure the condition VAE encoding stage runs before this stage."
-        )
+        if condition_latent is None:
+            # T2V realtime chunks carry no condition latent; the spatial shape comes
+            # from the requested height/width instead.
+            return super().get_latent_preparation_spec(
+                batch,
+                server_args,
+                batch_size,
+                num_frames,
+                device,
+            )
         return LatentPreparationSpec(
             shape=(
                 condition_latent.shape[0],
@@ -61,13 +67,14 @@ class RealtimeChunkLatentPreparationStage(LatentPreparationStage):
         return False
 
     def requires_batch_height_width(self, batch: Req, server_args: ServerArgs) -> bool:
-        return False
+        return batch.image_latent is None
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         result = VerificationResult()
-        result.add_check(
-            "image_latent", batch.image_latent, [V.is_tensor, V.with_dims(5)]
-        )
+        if batch.image_latent is not None:
+            result.add_check(
+                "image_latent", batch.image_latent, [V.is_tensor, V.with_dims(5)]
+            )
         result.add_check("generator", batch.generator, V.generator_or_list_generators)
         result.add_check("latents", batch.latents, V.none_or_tensor)
         return result

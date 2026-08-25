@@ -1148,6 +1148,44 @@ class CausalDMDDenoisingStage(DenoisingStage):
             for _ in range(self.num_transformer_blocks)
         ]
 
+    @staticmethod
+    def _identity_chunk_input(current_latents: torch.Tensor) -> torch.Tensor:
+        return current_latents
+
+    @torch.no_grad()
+    def forward_realtime_chunk(
+        self,
+        batch: Req,
+        server_args: ServerArgs,
+    ) -> Req:
+        """Denoise one realtime chunk against session-resident causal caches.
+
+        Unlike ``forward``, which owns the caches and denoises a whole video per
+        request, this consumes exactly the frames in ``batch.latents`` and leaves
+        the KV / cross-attention caches on the session so the next chunk request
+        continues from ``current_chunk_start_frame``.
+        """
+        ctx = self._prepare_causal_dmd_forward_context(batch, server_args)
+        cache_ctx = self._prepare_realtime_causal_caches(batch, server_args, ctx)
+
+        current_latents = self._denoise_realtime_causal_chunk(
+            batch,
+            server_args,
+            ctx=ctx,
+            cache_ctx=cache_ctx,
+            chunk_latents=ctx.latents,
+            prepare_model_input=self._identity_chunk_input,
+            prepare_context_input=self._identity_chunk_input,
+        )
+
+        self._advance_realtime_causal_cache(cache_ctx, num_frames=ctx.num_frames)
+
+        batch.latents = current_latents
+        batch.raw_latent_shape = current_latents.shape
+        if not cache_ctx.persist_state:
+            cache_ctx.cache_state.dispose()
+        return batch
+
     @torch.no_grad()
     def forward(
         self,
