@@ -10,7 +10,6 @@ from collections import deque
 from dataclasses import dataclass
 
 import zmq
-
 from sglang.multimodal_gen.runtime.disaggregation.dispatch_policy import (
     PoolDispatcher,
 )
@@ -27,11 +26,17 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     TransferMsgType,
     TransferPushMsg,
     TransferReadyMsg,
+    TransferReleaseRealtimeSessionMsg,
     decode_transfer_msg,
     encode_transfer_msg,
     is_transfer_message,
 )
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
+from sglang.multimodal_gen.runtime.utils.realtime_video import (
+    RAW_FRAME_BATCH_SIZES_FIELD,
+    RAW_FRAME_TENSOR_FIELD,
+    unpack_raw_frame_batches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -350,15 +355,18 @@ class DiffusionServer:
 
         req = reqs[0]
 
+        if self._is_release_realtime_session_req(req):
+            self._broadcast_realtime_session_release(req.session_id)
+            self._reply_to_client(
+                frontend,
+                client_identity,
+                {"status": "released", "session_id": req.session_id},
+            )
+            return
+
         if isinstance(req, dict) or not hasattr(req, "request_id"):
             # Send empty reply so REQ socket doesn't hang
-            try:
-                frontend.send_multipart(
-                    [client_identity, b"", pickle.dumps({"status": "ignored"})],
-                    zmq.NOBLOCK,
-                )
-            except zmq.Again:
-                pass
+            self._reply_to_client(frontend, client_identity, {"status": "ignored"})
             return
 
         request_id = getattr(req, "request_id", None)
@@ -390,6 +398,64 @@ class DiffusionServer:
             request_id,
         )
 
+    @staticmethod
+    def _reply_to_client(
+        frontend: zmq.Socket,
+        client_identity: bytes,
+        payload: dict,
+    ) -> None:
+        try:
+            frontend.send_multipart(
+                [client_identity, b"", pickle.dumps(payload)],
+                zmq.NOBLOCK,
+            )
+        except zmq.Again:
+            pass
+
+    @staticmethod
+    def _is_release_realtime_session_req(req) -> bool:
+        from sglang.multimodal_gen.runtime.entrypoints.utils import (
+            ReleaseRealtimeSessionReq,
+        )
+
+        return isinstance(req, ReleaseRealtimeSessionReq)
+
+    def _broadcast_realtime_session_release(self, realtime_session_id: str) -> None:
+        """Fan a session release out to every role that can hold session state.
+
+        Causal KV / cross-attention cache lives on the denoiser and the causal VAE
+        cache on the decoder, so a release that only reaches the head leaks both for
+        the process lifetime. The encoder is stateless today; it is included so a
+        model with encoder-side session state (StreamDiffusionV2's stream VAE encode)
+        does not need this routing rebuilt.
+        """
+        frames = encode_transfer_msg(
+            TransferReleaseRealtimeSessionMsg(
+                realtime_session_id=realtime_session_id
+            )
+        )
+        fanout = (
+            (RoleType.ENCODER, self._encoder_pushes),
+            (RoleType.DENOISER, self._denoiser_pushes),
+            (RoleType.DECODER, self._decoder_pushes),
+        )
+        for role, sockets in fanout:
+            for instance_idx, sock in enumerate(sockets or ()):
+                try:
+                    sock.send_multipart(frames, zmq.NOBLOCK)
+                except zmq.Again:
+                    logger.warning(
+                        "DiffusionServer: release for session %s could not be sent "
+                        "to %s instance %d (queue full)",
+                        realtime_session_id,
+                        role.value,
+                        instance_idx,
+                    )
+        logger.info(
+            "DiffusionServer: broadcast realtime session release %s",
+            realtime_session_id,
+        )
+
     def _handle_decoder_result_frames(self, frames: list) -> None:
         from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
             OutputBatch,
@@ -412,7 +478,15 @@ class DiffusionServer:
             audio=tensor_fields.get("audio"),
             audio_sample_rate=scalar_fields.get("audio_sample_rate"),
             error=scalar_fields.get("error"),
+            raw_frame_batches=unpack_raw_frame_batches(
+                tensor_fields.get(RAW_FRAME_TENSOR_FIELD),
+                scalar_fields.get(RAW_FRAME_BATCH_SIZES_FIELD),
+            ),
+            raw_frame_metadata=scalar_fields.get("raw_frame_metadata"),
         )
+        raw_frame_content_type = scalar_fields.get("raw_frame_content_type")
+        if raw_frame_content_type is not None:
+            output_batch.raw_frame_content_type = raw_frame_content_type
 
         try:
             if output_batch.error:

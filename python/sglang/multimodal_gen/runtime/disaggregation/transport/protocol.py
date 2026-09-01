@@ -23,6 +23,7 @@ class TransferMsgType:
     ALLOC = "transfer_alloc"
     PUSH = "transfer_push"
     READY = "transfer_ready"
+    RELEASE_REALTIME_SESSION = "transfer_release_realtime_session"
 
     # Registration
     REGISTER = "transfer_register"
@@ -94,6 +95,18 @@ class TransferDoneMsg:
     msg_type: str = TransferMsgType.DONE
     request_id: str = ""
     error: str | None = None
+
+
+@dataclass
+class TransferReleaseRealtimeSessionMsg:
+    """Tell a stateful role to drop a realtime session's caches.
+
+    ``realtime_session_id`` is the causal session the client owns, not the RDMA
+    ``session_id`` every other message in this module carries.
+    """
+
+    msg_type: str = TransferMsgType.RELEASE_REALTIME_SESSION
+    realtime_session_id: str = ""
 
 
 @dataclass

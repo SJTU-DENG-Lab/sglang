@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
-
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 if TYPE_CHECKING:
@@ -28,6 +27,9 @@ JPEG_FRAME_CONTENT_TYPE = "image/jpeg"
 RAW_RGB_CHANNELS = 3
 RAW_RGBA_CHANNELS = 4
 _RAW_RGB_DELTA_GZIP_LEVEL = 0
+
+RAW_FRAME_TENSOR_FIELD = "raw_frames"
+RAW_FRAME_BATCH_SIZES_FIELD = "raw_frame_batch_sizes"
 
 
 def build_delta_gzip_raw_rgb_payload(
@@ -206,6 +208,50 @@ def build_raw_rgb_frame_batches(
             "bytes_per_frame": frame_width * frame_height * channels,
         }
     return frame_batches, frame_metadata
+
+
+def pack_raw_frame_batches(
+    frame_batches: list[list[bytes]],
+) -> tuple[list[torch.Tensor], list[int]]:
+    """Flatten raw frame batches into a tensor list the transfer codec can carry.
+
+    The codec's list form is flat and JSON-safe metadata only, so the per-batch
+    nesting travels alongside as frame counts. Frames are not assumed to be equal
+    sized -- compressed content types produce variable-length frames.
+    """
+    frames: list[torch.Tensor] = []
+    batch_sizes: list[int] = []
+    for batch in frame_batches:
+        batch_sizes.append(len(batch))
+        for frame in batch:
+            # bytes is not writable; copy so torch does not warn per frame.
+            frames.append(torch.frombuffer(bytearray(frame), dtype=torch.uint8))
+    return frames, batch_sizes
+
+
+def unpack_raw_frame_batches(
+    frames: list[torch.Tensor] | torch.Tensor | None,
+    batch_sizes: list[int] | None,
+) -> list[list[bytes]] | None:
+    """Inverse of pack_raw_frame_batches."""
+    if frames is None or batch_sizes is None:
+        return None
+    if isinstance(frames, torch.Tensor):
+        frames = [frames]
+    if sum(batch_sizes) != len(frames):
+        raise ValueError(
+            f"raw frame count mismatch: batch_sizes sum to {sum(batch_sizes)}, "
+            f"got {len(frames)} frames"
+        )
+
+    frame_batches: list[list[bytes]] = []
+    cursor = 0
+    for size in batch_sizes:
+        frame_batches.append(
+            [frames[cursor + i].cpu().numpy().tobytes() for i in range(size)]
+        )
+        cursor += size
+    return frame_batches
 
 
 def _tensor_sample_to_rgb24_array(sample: torch.Tensor) -> np.ndarray:

@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 import zmq
-
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
@@ -57,6 +56,11 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
 from sglang.multimodal_gen.runtime.utils.distributed import broadcast_pyobj
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.realtime_video import (
+    RAW_FRAME_BATCH_SIZES_FIELD,
+    RAW_FRAME_TENSOR_FIELD,
+    pack_raw_frame_batches,
+)
 from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
 from sglang.srt.observability.trace import TraceReqContext
 
@@ -96,6 +100,11 @@ _EXCLUDE_FIELDS = frozenset(
         # Request scheduler is a local runtime object cloned from the pipeline
         # scheduler template. It may hold live mutable state and is not JSON-safe.
         "scheduler",
+        # RealtimeSession owns this role's causal state (DiT KV / cross-attention
+        # cache on the denoiser, VAE conv cache on the decoder). It is deliberately
+        # role-local: each role attaches its own via RealtimeSessionCache.attach
+        # keyed on realtime_session_id, and only the id crosses the boundary.
+        "session",
         "prompt_template",
         "max_sequence_length",
         # trace_ctx holds live OTel SDK objects that aren't JSON-serializable.
@@ -1114,12 +1123,29 @@ class SchedulerDisaggMixin:
             self._handle_transfer_push(msg)
         elif msg_type == TransferMsgType.READY:
             self._handle_transfer_ready(msg)
+        elif msg_type == TransferMsgType.RELEASE_REALTIME_SESSION:
+            self._handle_release_realtime_session_msg(msg)
         else:
             logger.warning(
                 "Transfer %s: unknown message type %s",
                 self._disagg_role.value.upper(),
                 msg_type,
             )
+
+    def _handle_release_realtime_session_msg(self: Scheduler, msg: dict) -> None:
+        """Drop a realtime session's caches on this rank's worker.
+
+        Every rank owns its own RealtimeSessionCache, so this runs on all ranks
+        rather than rank 0 only.
+        """
+        realtime_session_id = msg.get("realtime_session_id", "")
+        if not realtime_session_id:
+            logger.warning(
+                "Disagg %s: release message without realtime_session_id",
+                self._disagg_role.value.upper(),
+            )
+            return
+        self.worker.release_realtime_session(realtime_session_id)
 
     def _handle_transfer_non_rank0(self: Scheduler, frames: list) -> None:
         """Handle transfer messages on non-rank-0 workers.
@@ -1136,6 +1162,9 @@ class SchedulerDisaggMixin:
             # over NCCL. Participate in the matching broadcast here.
             req = self._broadcast_req_to_all_ranks(None)
             self._disagg_compute_non_rank0(req)
+        elif msg_type == TransferMsgType.RELEASE_REALTIME_SESSION:
+            # Session caches are per-rank worker state, so every rank must release.
+            self._handle_release_realtime_session_msg(msg)
         # else: transfer_alloc, transfer_push — skip (rank-0-only operations)
 
     def _handle_transfer_alloc(self: Scheduler, msg: dict) -> None:
@@ -1499,6 +1528,18 @@ class SchedulerDisaggMixin:
             scalar_fields["audio_sample_rate"] = output_batch.audio_sample_rate
         if output_batch.error is not None:
             scalar_fields["error"] = output_batch.error
+        # Realtime requests set return_raw_frames, so the worker has already
+        # materialized frames and cleared output; without this the head would get an
+        # empty OutputBatch.
+        if output_batch.raw_frame_batches is not None:
+            frames, batch_sizes = pack_raw_frame_batches(output_batch.raw_frame_batches)
+            tensor_fields[RAW_FRAME_TENSOR_FIELD] = frames
+            scalar_fields[RAW_FRAME_BATCH_SIZES_FIELD] = batch_sizes
+            scalar_fields["raw_frame_content_type"] = (
+                output_batch.raw_frame_content_type
+            )
+            if output_batch.raw_frame_metadata is not None:
+                scalar_fields["raw_frame_metadata"] = output_batch.raw_frame_metadata
 
         if self._pool_result_push is not None:
             send_tensors(self._pool_result_push, tensor_fields, scalar_fields)

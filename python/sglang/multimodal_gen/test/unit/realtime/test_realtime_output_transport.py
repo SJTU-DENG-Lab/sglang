@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import msgspec.msgpack
 import numpy as np
+import pytest
 import torch
-
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime import (
     realtime_output_adapter,
 )
@@ -20,7 +20,9 @@ from sglang.multimodal_gen.runtime.utils.realtime_video import (
     WEBP_FRAME_CONTENT_TYPE,
     build_delta_gzip_raw_rgb_payload,
     build_raw_rgb_frame_batches,
+    pack_raw_frame_batches,
     restore_delta_gzip_raw_rgb_payload,
+    unpack_raw_frame_batches,
 )
 
 
@@ -37,6 +39,29 @@ def _unpack_frame_batch_messages(payloads):
             frame_payload = next(payload_iter)
         messages.append((message, frame_payload))
     return messages
+
+
+def test_raw_frame_batches_survive_tensor_transport_round_trip():
+    frame_batches = [
+        [b"\x00\x01\x02", b"\x03\x04\x05"],
+        [b"\xff\xfe"],
+    ]
+
+    frames, batch_sizes = pack_raw_frame_batches(frame_batches)
+
+    assert batch_sizes == [2, 1]
+    assert len(frames) == 3
+    assert all(frame.dtype == torch.uint8 for frame in frames)
+    assert unpack_raw_frame_batches(frames, batch_sizes) == frame_batches
+
+
+def test_unpack_raw_frame_batches_handles_absence_and_rejects_count_mismatch():
+    frames, batch_sizes = pack_raw_frame_batches([[b"ab", b"cd"]])
+
+    assert unpack_raw_frame_batches(None, batch_sizes) is None
+    assert unpack_raw_frame_batches(frames, None) is None
+    with pytest.raises(ValueError, match="raw frame count mismatch"):
+        unpack_raw_frame_batches(frames, [3])
 
 
 def test_raw_rgb_frame_batches_preserve_frame_bytes_and_metadata():
