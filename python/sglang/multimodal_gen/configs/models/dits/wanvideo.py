@@ -105,6 +105,7 @@ class WanVideoArchConfig(DiTArchConfig):
     )
     num_frames_per_block: int = 3
     sliding_window_num_frames: int = 21
+    rolling_forcing_attention_sink: bool = False
     attention_type: str = "original"
     sla_topk: float = 0.1
 

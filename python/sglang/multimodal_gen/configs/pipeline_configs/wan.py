@@ -314,6 +314,31 @@ class SelfForcingWanT2V480PConfig(WanT2V480PConfig):
 
 
 @dataclass
+class RollingForcingWanT2V480PConfig(SelfForcingWanT2V480PConfig):
+    """Rolling Forcing inference on the Wan2.1-T2V-1.3B backbone."""
+
+    realtime_causal_sink_size: int | None = None
+    realtime_causal_kv_cache_num_frames: int | None = None
+    dmd_denoising_steps: list[int] | None = field(
+        default_factory=lambda: [1000, 800, 600, 400, 200]
+    )
+    context_noise: int = 0
+    rolling_forcing_checkpoint_path: str | None = None
+    rolling_forcing_use_ema: bool = True
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.vae_config.use_temporal_scaling_frames = False
+        arch = self.dit_config.arch_config
+        arch.num_frames_per_block = 3
+        arch.sliding_window_num_frames = 21
+        arch.sink_size = 3
+        arch.rolling_forcing_attention_sink = True
+        self.dit_config.model_class_name_override = "CausalWanTransformer3DModel"
+        self.dit_config.torch_compile_mode = "default"
+
+
+@dataclass
 class SelfForcingWanRealtimeConfig(SelfForcingWanT2V480PConfig):
     """Realtime alias of the Self-Forcing Wan causal DMD config.
 
@@ -335,6 +360,23 @@ class SelfForcingWanRealtimeConfig(SelfForcingWanT2V480PConfig):
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         # A realtime session runs every component on every chunk, so paying an
         # offload round trip per chunk would dominate the chunk interval.
+        return ModelDeploymentConfig(
+            dit_layerwise_offload_modes=("memory",),
+            keep_resident_min_available_gb=60,
+            keep_resident_components=("dit", "text_encoder", "vae"),
+        )
+
+
+@dataclass
+class RollingForcingWanRealtimeConfig(RollingForcingWanT2V480PConfig):
+    """Session-aware Rolling Forcing with one emitted block per request."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.vae_config.load_encoder = False
+        self.vae_config.load_decoder = True
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
             dit_layerwise_offload_modes=("memory",),
             keep_resident_min_available_gb=60,

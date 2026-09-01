@@ -56,6 +56,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.stablediffusion3 import (
     StableDiffusion3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+    RollingForcingWanRealtimeConfig,
+    RollingForcingWanT2V480PConfig,
     SelfForcingWanRealtimeConfig,
     SelfForcingWanT2V480PConfig,
     WanI2V480PConfig,
@@ -91,6 +93,8 @@ __all__ = [
     "WanI2V480PConfig",
     "WanT2V720PConfig",
     "WanI2V720PConfig",
+    "RollingForcingWanT2V480PConfig",
+    "RollingForcingWanRealtimeConfig",
     "SelfForcingWanT2V480PConfig",
     "SelfForcingWanRealtimeConfig",
     "ZImagePipelineConfig",

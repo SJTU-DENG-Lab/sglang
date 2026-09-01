@@ -38,6 +38,7 @@ def _register_builtin_realtime_model_adapters() -> None:
         SanaWMRealtimeConfig,
     )
     from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+        RollingForcingWanT2V480PConfig,
         SelfForcingWanRealtimeConfig,
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.lingbot_world_realtime_adapter import (
@@ -48,6 +49,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.sana_wm_realtime_adapter import (
         SanaWMRealtimeAdapter,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.wan_rolling_forcing_realtime_adapter import (
+        WanRollingForcingRealtimeAdapter,
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.wan_self_forcing_realtime_adapter import (
         WanSelfForcingRealtimeAdapter,
@@ -68,6 +72,10 @@ def _register_builtin_realtime_model_adapters() -> None:
     register_realtime_model_adapter(
         SelfForcingWanRealtimeConfig,
         WanSelfForcingRealtimeAdapter,
+    )
+    register_realtime_model_adapter(
+        RollingForcingWanT2V480PConfig,
+        WanRollingForcingRealtimeAdapter,
     )
     _BUILTIN_ADAPTERS_REGISTERED = True
 

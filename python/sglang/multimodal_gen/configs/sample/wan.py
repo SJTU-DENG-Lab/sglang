@@ -288,6 +288,11 @@ class SelfForcingWanT2V480PConfig(WanT2V_1_3B_SamplingParams):
 
 
 @dataclass
+class RollingForcingWanT2V480PSamplingParams(WanT2V_1_3B_SamplingParams):
+    num_frames: int = 81
+
+
+@dataclass
 class SelfForcingWanRealtimeSamplingParams(SelfForcingWanT2V480PConfig):
     # The DMD student is distilled; the causal denoising stage never runs CFG.
     guidance_scale: float = 1.0
@@ -309,3 +314,10 @@ class SelfForcingWanRealtimeSamplingParams(SelfForcingWanT2V480PConfig):
         dmd_denoising_steps = server_args.pipeline_config.dmd_denoising_steps
         if dmd_denoising_steps:
             self.num_inference_steps = len(dmd_denoising_steps)
+
+
+@dataclass
+class RollingForcingWanRealtimeSamplingParams(
+    SelfForcingWanRealtimeSamplingParams
+):
+    num_inference_steps: int = 5

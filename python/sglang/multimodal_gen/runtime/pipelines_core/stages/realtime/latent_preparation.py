@@ -104,3 +104,23 @@ class RealtimeChunkLatentPreparationStage(LatentPreparationStage):
         result.add_check("generator", batch.generator, V.generator_or_list_generators)
         result.add_check("latents", batch.latents, V.none_or_tensor)
         return result
+
+
+class RollingForcingRealtimeLatentPreparationStage(RealtimeChunkLatentPreparationStage):
+    """Prepare RF's full mixed-noise frontier on the first session request."""
+
+    def get_forward_latent_num_frames(
+        self,
+        batch: Req,
+        server_args: ServerArgs,
+    ) -> int:
+        block_frames = super().get_forward_latent_num_frames(batch, server_args)
+        if not self._is_realtime_batch(batch):
+            return block_frames
+        if int(batch.block_idx or 0) != 0:
+            return block_frames
+
+        denoising_steps = server_args.pipeline_config.dmd_denoising_steps
+        if not denoising_steps:
+            raise ValueError("Rolling Forcing requires dmd_denoising_steps")
+        return block_frames * len(denoising_steps)
