@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import torch
-
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationSpec,
@@ -21,13 +20,28 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 class RealtimeChunkLatentPreparationStage(LatentPreparationStage):
     """Prepare one realtime causal DiT chunk from the encoded condition shape."""
 
+    @staticmethod
+    def _is_realtime_batch(batch: Req) -> bool:
+        return bool(
+            getattr(batch, "session", None) is not None
+            or getattr(batch, "realtime_session_id", None)
+            or getattr(batch, "realtime_chunk_size", None) is not None
+        )
+
+    @staticmethod
+    def _dit_arch_config(server_args: ServerArgs):
+        return server_args.pipeline_config.dit_config.arch_config
+
     def get_forward_latent_num_frames(
         self,
         batch: Req,
         server_args: ServerArgs,
     ) -> int:
+        if not self._is_realtime_batch(batch):
+            return super().get_forward_latent_num_frames(batch, server_args)
         return int(
-            batch.realtime_chunk_size or self.transformer.config.num_frames_per_block
+            batch.realtime_chunk_size
+            or self._dit_arch_config(server_args).num_frames_per_block
         )
 
     def get_latent_preparation_spec(
@@ -38,6 +52,14 @@ class RealtimeChunkLatentPreparationStage(LatentPreparationStage):
         num_frames: int,
         device: torch.device | str,
     ) -> LatentPreparationSpec:
+        if not self._is_realtime_batch(batch):
+            return super().get_latent_preparation_spec(
+                batch,
+                server_args,
+                batch_size,
+                num_frames,
+                device,
+            )
         condition_latent = batch.image_latent
         if condition_latent is None:
             # T2V realtime chunks carry no condition latent; the spatial shape comes
@@ -52,7 +74,7 @@ class RealtimeChunkLatentPreparationStage(LatentPreparationStage):
         return LatentPreparationSpec(
             shape=(
                 condition_latent.shape[0],
-                self.transformer.config.out_channels,
+                self._dit_arch_config(server_args).out_channels,
                 num_frames,
                 condition_latent.shape[3],
                 condition_latent.shape[4],
@@ -64,10 +86,14 @@ class RealtimeChunkLatentPreparationStage(LatentPreparationStage):
         )
 
     def should_scale_initial_noise(self, batch: Req, server_args: ServerArgs) -> bool:
-        return False
+        if self._is_realtime_batch(batch):
+            return False
+        return super().should_scale_initial_noise(batch, server_args)
 
     def requires_batch_height_width(self, batch: Req, server_args: ServerArgs) -> bool:
-        return batch.image_latent is None
+        if self._is_realtime_batch(batch):
+            return batch.image_latent is None
+        return super().requires_batch_height_width(batch, server_args)
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         result = VerificationResult()

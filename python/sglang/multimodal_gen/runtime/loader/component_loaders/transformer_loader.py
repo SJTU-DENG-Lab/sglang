@@ -217,7 +217,14 @@ class TransformerLoader(ComponentLoader):
         dit_config = getattr(server_args.pipeline_config, pipeline_dit_config_attr)
         dit_config.update_model_arch(config)
 
-        cls_name = config.pop("_class_name")
+        checkpoint_cls_name = config.pop("_class_name")
+        cls_name = dit_config.model_class_name_override or checkpoint_cls_name
+        if cls_name != checkpoint_cls_name:
+            logger.info(
+                "Using transformer implementation override %s (checkpoint declares %s)",
+                cls_name,
+                checkpoint_cls_name,
+            )
         model_cls, _ = ModelRegistry.resolve_model_cls(cls_name)
         is_minimax_h3 = model_cls.__name__ == "MiniMaxH3DiTModel"
         if is_minimax_h3:

@@ -6,6 +6,7 @@
 LingBot-World realtime causal DMD pipeline.
 """
 
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_self_forcing_flow_match import (
     SelfForcingFlowMatchScheduler,
 )
@@ -53,48 +54,72 @@ class LingBotWorldCausalDMDPipeline(LoRAPipeline, ComposedPipelineBase):
         )
 
     def create_pipeline_stages(self, server_args) -> None:
-        self.add_stage(RealtimeInputValidationStage())
-        self.add_stage(
-            RealtimeTextEncodingStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            RealtimeInputValidationStage,
+            "RealtimeInputValidationStage",
+        )
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: RealtimeTextEncodingStage(
                 text_encoders=[self.get_module("text_encoder")],
                 tokenizers=[self.get_module("tokenizer")],
-            )
+            ),
+            "RealtimeTextEncodingStage",
         )
 
         image_encoder = self.get_module("image_encoder", None)
         image_processor = self.get_module("image_processor", None)
-        self.add_stage_if(
-            image_encoder is not None and image_processor is not None,
-            ImageEncodingStage(
-                image_encoder=image_encoder,
-                image_processor=image_processor,
-            ),
-        )
+        if image_encoder is not None and image_processor is not None:
+            self.add_stage_factory(
+                RoleType.ENCODER,
+                lambda: ImageEncodingStage(
+                    image_encoder=image_encoder,
+                    image_processor=image_processor,
+                ),
+                "ImageEncodingStage",
+            )
 
-        self.add_stage(AuxiliaryConditionEncodingStage())
-        self.add_stage(
-            RealtimeImageVAEEncodingStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            AuxiliaryConditionEncodingStage,
+            "AuxiliaryConditionEncodingStage",
+        )
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: RealtimeImageVAEEncodingStage(
                 vae=self.get_module("vae"),
-            )
+            ),
+            "RealtimeImageVAEEncodingStage",
         )
-        self.add_stage(DMDTimestepPreparationStage(self.get_module("scheduler")))
-        self.add_stage(
-            RealtimeChunkLatentPreparationStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: DMDTimestepPreparationStage(self.get_module("scheduler")),
+            "DMDTimestepPreparationStage",
+        )
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: RealtimeChunkLatentPreparationStage(
                 scheduler=self.get_module("scheduler"),
-                transformer=self.get_module("transformer"),
-            )
+                transformer=self.get_module("transformer", None),
+            ),
+            "RealtimeChunkLatentPreparationStage",
         )
-        self.add_stage(
-            LingBotWorldCausalDMDDenoisingStage(
+        self.add_stage_factory(
+            RoleType.DENOISER,
+            lambda: LingBotWorldCausalDMDDenoisingStage(
                 transformer=self.get_module("transformer"),
                 scheduler=self.get_module("scheduler"),
             ),
+            "LingBotWorldCausalDMDDenoisingStage",
         )
-        self.add_stage(
-            CausalVaeDecodingStage(
+        self.add_stage_factory(
+            RoleType.DECODER,
+            lambda: CausalVaeDecodingStage(
                 vae=self.get_module("vae"),
                 pipeline=self,
-            )
+            ),
+            "CausalVaeDecodingStage",
         )
 
 

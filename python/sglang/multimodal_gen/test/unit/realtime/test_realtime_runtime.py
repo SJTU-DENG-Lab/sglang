@@ -8,7 +8,6 @@ import msgspec.msgpack
 import numpy as np
 import pytest
 import torch
-
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
     LingBotWorldCausalDMDConfig,
     _actions_to_c2ws,
@@ -141,6 +140,105 @@ def test_realtime_session_cache_reuses_and_releases_state():
     assert cache.release("session-a")
     assert state.disposed
     assert not cache.release("session-a")
+
+
+def test_realtime_session_cache_accepts_contiguous_chunks():
+    cache = RealtimeSessionCache(max_sessions=4)
+    session = None
+
+    for block_idx in range(5):
+        req = _Req(
+            realtime_session_id="session-a",
+            block_idx=block_idx,
+            session=None,
+        )
+        cache.attach(req)
+        session = session or req.session
+        assert req.session is session
+        assert req.session.next_block_idx == block_idx + 1
+
+
+@pytest.mark.parametrize(
+    ("seen_blocks", "invalid_block", "expected_block"),
+    [
+        ([0, 1], 1, 2),
+        ([0], 3, 1),
+    ],
+    ids=["duplicate", "skipped"],
+)
+def test_realtime_session_cache_rejects_noncontiguous_chunks(
+    seen_blocks, invalid_block, expected_block
+):
+    cache = RealtimeSessionCache(max_sessions=4)
+    for block_idx in seen_blocks:
+        cache.attach(
+            _Req(
+                realtime_session_id="session-a",
+                block_idx=block_idx,
+                session=None,
+            )
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=rf"expected block_idx={expected_block}, got {invalid_block}",
+    ):
+        cache.attach(
+            _Req(
+                realtime_session_id="session-a",
+                block_idx=invalid_block,
+                session=None,
+            )
+        )
+
+
+def test_realtime_session_cache_block_zero_resets_and_disposes_old_state():
+    cache = RealtimeSessionCache(max_sessions=4)
+    first = _Req(realtime_session_id="session-a", block_idx=0, session=None)
+    cache.attach(first)
+    old_state = first.session.get_or_create_state(_State)
+    cache.attach(
+        _Req(realtime_session_id="session-a", block_idx=1, session=None)
+    )
+
+    restart = _Req(realtime_session_id="session-a", block_idx=0, session=None)
+    cache.attach(restart)
+
+    assert restart.session is not first.session
+    assert old_state.disposed
+    assert restart.session.next_block_idx == 1
+    follow_up = _Req(
+        realtime_session_id="session-a",
+        block_idx=1,
+        session=None,
+    )
+    cache.attach(follow_up)
+    assert follow_up.session is restart.session
+    assert follow_up.session.next_block_idx == 2
+
+
+def test_realtime_session_cache_evicts_and_disposes_least_recent_session():
+    cache = RealtimeSessionCache(max_sessions=2)
+    first = _Req(realtime_session_id="session-a", block_idx=0, session=None)
+    second = _Req(realtime_session_id="session-b", block_idx=0, session=None)
+    cache.attach(first)
+    first_state = first.session.get_or_create_state(_State)
+    cache.attach(second)
+    second_state = second.session.get_or_create_state(_State)
+
+    # Touch A so B becomes the least recently used entry.
+    cache.attach(
+        _Req(realtime_session_id="session-a", block_idx=1, session=None)
+    )
+    third = _Req(realtime_session_id="session-c", block_idx=0, session=None)
+    cache.attach(third)
+
+    assert not first_state.disposed
+    assert second_state.disposed
+    assert cache.release("session-a")
+    assert first_state.disposed
+    assert not cache.release("session-b")
+    assert cache.release("session-c")
 
 
 def test_realtime_session_cache_rejects_missing_nonzero_chunk():
@@ -365,7 +463,7 @@ def test_lingbot_realtime_adapter_rejects_composite_input_atomically():
 
     state = adapter._state(session)
     assert not state.has_prompt()
-    assert state.sample_camera_actions(3) is None
+    assert state.sample_camera_actions(3) == [[], [], []]
 
 
 def test_lingbot_realtime_prompt_event_marks_crossattn_reset():
@@ -1002,7 +1100,6 @@ def test_realtime_chunk_latent_preparation_uses_chunk_spec():
     from unittest.mock import patch
 
     import torch
-
     from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
         RealtimeChunkLatentPreparationStage,
     )
@@ -1041,7 +1138,12 @@ def test_realtime_chunk_latent_preparation_uses_chunk_spec():
             side_effect=fake_randn_tensor,
         ),
     ):
-        result = stage.forward(batch, SimpleNamespace())
+        result = stage.forward(
+            batch,
+            SimpleNamespace(
+                pipeline_config=SimpleNamespace(dit_config=transformer.config)
+            ),
+        )
 
     assert tuple(result.latents.shape) == (2, 16, 2, 4, 5)
     assert result.latents.dtype == torch.float32
@@ -1068,7 +1170,6 @@ def test_lingbot_camera_actions_have_deterministic_pose_precision():
 
 def test_lingbot_camera_condition_uses_condition_inputs_without_session():
     import torch
-
     from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
         LingBotWorldCausalDMDConfig,
     )

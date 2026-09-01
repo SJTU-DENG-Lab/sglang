@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch  # type: ignore
-
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.kvcache.causal_attention_cache import (
     CausalSelfAttentionKVCache,
@@ -458,6 +457,7 @@ class CausalDMDDenoisingStage(DenoisingStage):
     ) -> CausalDMDCachePolicy:
         self._apply_causal_cache_overrides(batch, server_args)
         sequence_shard_enabled = self._causal_sequence_shard_enabled(batch)
+        batch_cache_kwargs = self._causal_kv_cache_kwargs_for_batch(batch) or {}
         policy = CausalDMDCachePolicy(
             sequence_shard_enabled=sequence_shard_enabled,
             num_attention_heads=self._num_causal_cache_attention_heads(
@@ -469,7 +469,10 @@ class CausalDMDDenoisingStage(DenoisingStage):
             expected_sink_tokens=self._get_causal_sink_tokens(),
             kv_cache_kwargs={},
         )
-        policy.kv_cache_kwargs = self._causal_kv_cache_kwargs(policy)
+        policy.kv_cache_kwargs = {
+            **batch_cache_kwargs,
+            **self._causal_kv_cache_kwargs(policy),
+        }
         return policy
 
     def _get_realtime_causal_cache_state(
@@ -503,6 +506,8 @@ class CausalDMDDenoisingStage(DenoisingStage):
             or causal_kv_cache[0].cache_size != policy.expected_cache_tokens
             or causal_kv_cache[0].num_cache_heads != policy.num_attention_heads
             or causal_kv_cache[0].sink_tokens != policy.expected_sink_tokens
+            or causal_kv_cache[0].global_sink_tokens
+            != int(policy.kv_cache_kwargs.get("global_sink_tokens", 0))
         )
 
     def _prepare_realtime_causal_caches(
@@ -630,6 +635,43 @@ class CausalDMDDenoisingStage(DenoisingStage):
             return batch.generator[0]
         return batch.generator
 
+    def _chunk_noise_generator(
+        self,
+        batch: Req,
+        *,
+        device: torch.device,
+        start_frame: int,
+    ):
+        """Generator the DMD re-noising of one causal chunk draws from.
+
+        Overridden by stages whose chunk noise must be reproducible independently
+        of the request that carries it -- see _derived_chunk_noise_generator.
+        """
+        del device, start_frame
+        return self._single_generator(batch)
+
+    def _derived_chunk_noise_generator(
+        self,
+        batch: Req,
+        *,
+        device: torch.device,
+        start_frame: int,
+    ) -> torch.Generator:
+        """A generator seeded from (request seed, absolute latent frame offset).
+
+        Keying on start_frame -- the same quantity the KV cache indexes by -- makes
+        one chunk's noise depend on nothing but the seed and where the chunk sits in
+        the video. That holds whether the stage runs in a monolithic pipeline or on a
+        disagg denoiser role, which is what lets the two be compared bit for bit; a
+        generator carried on the request cannot, because Req.generator does not cross
+        the role boundary (see disaggregation/scheduler_mixin.py _EXCLUDE_FIELDS).
+        """
+        seeds = batch.seeds
+        base_seed = int(seeds[0]) if seeds else 0
+        # Arbitrary odd multiplier; only needs to keep (seed, frame) pairs apart.
+        mixed = (base_seed * 6_364_136_223_846_793_005 + int(start_frame)) % (2**63 - 1)
+        return torch.Generator(device=device).manual_seed(mixed)
+
     @staticmethod
     def _expand_timestep(
         timestep: torch.Tensor, batch_size: int, device
@@ -653,6 +695,8 @@ class CausalDMDDenoisingStage(DenoisingStage):
         attn_metadata,
         target_dtype: torch.dtype,
         autocast_enabled: bool,
+        updating_cache: bool = False,
+        cache_start_tokens: int | None = None,
     ) -> torch.Tensor:
         if self._component_residency_manager is not None:
             self._manage_dit_use_site(self.transformer, "transformer", batch)
@@ -675,7 +719,13 @@ class CausalDMDDenoisingStage(DenoisingStage):
                 kv_cache=kv_cache,
                 crossattn_cache=crossattn_cache,
                 current_start=current_start_tokens,
+                cache_start=(
+                    current_start_tokens
+                    if cache_start_tokens is None
+                    else cache_start_tokens
+                ),
                 start_frame=start_frame,
+                updating_cache=updating_cache,
                 **image_kwargs,
                 **pos_cond_kwargs,
             )
@@ -747,11 +797,14 @@ class CausalDMDDenoisingStage(DenoisingStage):
         next_timestep: torch.Tensor,
         scheduler,
         device,
+        noise_generator=None,
     ) -> torch.Tensor:
+        if noise_generator is None:
+            noise_generator = self._single_generator(batch)
         noise = torch.randn(
             raw_latent_shape,
             dtype=x0_btchw.dtype,
-            generator=self._single_generator(batch),
+            generator=noise_generator,
             device=device,
         )
         return scheduler.add_noise(
@@ -786,6 +839,12 @@ class CausalDMDDenoisingStage(DenoisingStage):
         noise_latents_btchw = current_latents.permute(0, 2, 1, 3, 4)
         raw_latent_shape = noise_latents_btchw.shape
         attn_metadata = None
+        # One generator per chunk, drawn from in timestep order.
+        noise_generator = self._chunk_noise_generator(
+            batch,
+            device=device,
+            start_frame=start_frame,
+        )
 
         for i, timestep in enumerate(timesteps):
             noise_latents = noise_latents_btchw
@@ -820,6 +879,7 @@ class CausalDMDDenoisingStage(DenoisingStage):
                     next_timestep=next_timestep,
                     scheduler=scheduler,
                     device=device,
+                    noise_generator=noise_generator,
                 )
                 current_latents = noise_latents_btchw.permute(0, 2, 1, 3, 4)
             else:
@@ -846,11 +906,13 @@ class CausalDMDDenoisingStage(DenoisingStage):
         attn_metadata,
         target_dtype: torch.dtype,
         autocast_enabled: bool,
+        updating_cache: bool = False,
     ) -> None:
         """fill the self-attn KV cache by performing a one-time forward on DiT"""
         context_noise = getattr(server_args.pipeline_config, "context_noise", 0)
+        num_context_frames = context_input.shape[2]
         timestep = torch.full(
-            (context_input.shape[0], 1),
+            (context_input.shape[0], num_context_frames),
             int(context_noise),
             device=context_input.device,
             dtype=torch.long,
@@ -870,6 +932,7 @@ class CausalDMDDenoisingStage(DenoisingStage):
             attn_metadata=attn_metadata,
             target_dtype=target_dtype,
             autocast_enabled=autocast_enabled,
+            updating_cache=updating_cache,
         )
 
     def _warm_up_causal_context_cache(

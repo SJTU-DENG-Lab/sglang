@@ -31,6 +31,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
         LingBotWorldCausalDMDConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import (
+        LongLive2T2VConfig,
+    )
     from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import (
         SanaWMRealtimeConfig,
     )
@@ -39,6 +42,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.lingbot_world_realtime_adapter import (
         LingBotWorldRealtimeAdapter,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.longlive2_realtime_adapter import (
+        LongLive2RealtimeAdapter,
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.sana_wm_realtime_adapter import (
         SanaWMRealtimeAdapter,
@@ -50,6 +56,10 @@ def _register_builtin_realtime_model_adapters() -> None:
     register_realtime_model_adapter(
         LingBotWorldCausalDMDConfig,
         LingBotWorldRealtimeAdapter,
+    )
+    register_realtime_model_adapter(
+        LongLive2T2VConfig,
+        LongLive2RealtimeAdapter,
     )
     register_realtime_model_adapter(
         SanaWMRealtimeConfig,

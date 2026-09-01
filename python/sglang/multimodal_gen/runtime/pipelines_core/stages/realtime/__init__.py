@@ -6,6 +6,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.base import (
     RealtimeDiffusionStage,
     RealtimeStageComponent,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.causal_denoising import (
+    CausalDMDRealtimeStageMixin,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.input_validation import (
     RealtimeInputValidationStage,
 )
@@ -21,6 +24,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.vae import (
 )
 
 __all__ = [
+    "CausalDMDRealtimeStageMixin",
     "CausalVaeDecodingStage",
     "RealtimeChunkLatentPreparationStage",
     "RealtimeDiffusionStage",

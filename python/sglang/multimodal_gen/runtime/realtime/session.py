@@ -22,6 +22,9 @@ class RealtimeSession:
 
     def __init__(self) -> None:
         self._states: dict[type[BaseRealtimeState], BaseRealtimeState] = {}
+        # block_idx this session expects next; a chunk that does not match it would
+        # corrupt the causal caches rather than fail, so attach() rejects it.
+        self.next_block_idx = 0
 
     @staticmethod
     def resolve_session_id(req: Any) -> str | None:
@@ -47,6 +50,7 @@ class RealtimeSession:
         for state in list(self._states.values()):
             state.dispose()
         self._states.clear()
+        self.next_block_idx = 0
 
 
 class RealtimeSessionCache:
@@ -101,9 +105,36 @@ class RealtimeSessionCache:
             self._sessions[session_id] = new_session
             logger.info("Realtime session reset: session_id=%s", session_id)
 
-        req.session = self._sessions[session_id]
+        session = self._sessions[session_id]
+        self._verify_chunk_order(session_id, session, req)
+        req.session = session
         self._sessions.move_to_end(session_id)
         self._evict_stale_sessions()
+
+    @staticmethod
+    def _verify_chunk_order(
+        session_id: str, session: RealtimeSession, req: Any
+    ) -> None:
+        """Reject a chunk that is not the one this session expects next.
+
+        A causal session's DiT KV and VAE conv caches advance by exactly one block
+        per chunk, so a duplicate or skipped block_idx silently desynchronizes them
+        from the frames they describe. Disaggregated serving makes that reachable:
+        chunks cross process boundaries and can be retried or reordered.
+        """
+        block_idx = int(req.block_idx or 0)
+        if block_idx == 0:
+            # block 0 restarts the session; attach() has already created or swapped
+            # the state it belongs to.
+            session.next_block_idx = 1
+            return
+        if block_idx != session.next_block_idx:
+            raise ValueError(
+                "Out-of-order realtime chunk for "
+                f"session_id={session_id}: expected block_idx="
+                f"{session.next_block_idx}, got {block_idx}."
+            )
+        session.next_block_idx = block_idx + 1
 
     def _evict_stale_sessions(self) -> None:
         while len(self._sessions) > self.max_sessions:

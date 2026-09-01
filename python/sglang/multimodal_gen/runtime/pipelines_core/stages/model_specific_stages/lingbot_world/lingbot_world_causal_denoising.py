@@ -6,7 +6,6 @@
 from typing import Any
 
 import torch
-
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_world_size,
@@ -31,6 +30,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
     LINGBOT_INTERACTIVE_KV_WINDOW_CACHE,
     LINGBOT_PROMPT_UPDATED_CONDITION,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.causal_denoising import (
+    CausalDMDRealtimeStageMixin,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     StageValidators as V,
 )
@@ -44,7 +46,10 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-class LingBotWorldCausalDMDDenoisingStage(CausalDMDDenoisingStage):
+class LingBotWorldCausalDMDDenoisingStage(
+    CausalDMDRealtimeStageMixin,
+    CausalDMDDenoisingStage,
+):
     """Causal DMD denoising with I2V condition concatenation for LingBot-World.
 
     The LingBot-World transformer has ``in_channels = 36`` and expects

@@ -10,13 +10,13 @@ remains the one-shot whole-video path.
 from __future__ import annotations
 
 import torch
-
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     SelfForcingWanRealtimeConfig,
 )
 from sglang.multimodal_gen.configs.sample.wan import (
     SelfForcingWanRealtimeSamplingParams,
 )
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_self_forcing_flow_match import (
     SelfForcingFlowMatchScheduler,
 )
@@ -32,6 +32,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import
     CausalDMDDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
+    CausalDMDRealtimeStageMixin,
     CausalVaeDecodingStage,
     RealtimeChunkLatentPreparationStage,
     RealtimeInputValidationStage,
@@ -46,12 +47,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
-class WanCausalDMDRealtimeDenoisingStage(CausalDMDDenoisingStage):
+class WanCausalDMDRealtimeDenoisingStage(
+    CausalDMDRealtimeStageMixin,
+    CausalDMDDenoisingStage,
+):
     """Per-chunk causal DMD denoising against session-resident caches."""
-
-    @torch.no_grad()
-    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        return self.forward_realtime_chunk(batch, server_args)
 
     def _get_causal_dmd_scheduler(self, batch: Req, server_args: ServerArgs):
         scheduler = batch.scheduler
@@ -110,31 +110,47 @@ class WanCausalDMDRealtimePipeline(LoRAPipeline, ComposedPipelineBase):
         )
 
     def create_pipeline_stages(self, server_args: ServerArgs) -> None:
-        self.add_stage(RealtimeInputValidationStage())
-        self.add_stage(
-            RealtimeTextEncodingStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            RealtimeInputValidationStage,
+            "RealtimeInputValidationStage",
+        )
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: RealtimeTextEncodingStage(
                 text_encoders=[self.get_module("text_encoder")],
                 tokenizers=[self.get_module("tokenizer")],
-            )
+            ),
+            "RealtimeTextEncodingStage",
         )
-        self.add_stage(DMDTimestepPreparationStage(self.get_module("scheduler")))
-        self.add_stage(
-            RealtimeChunkLatentPreparationStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: DMDTimestepPreparationStage(self.get_module("scheduler")),
+            "DMDTimestepPreparationStage",
+        )
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: RealtimeChunkLatentPreparationStage(
                 scheduler=self.get_module("scheduler"),
                 transformer=self.get_module("transformer"),
-            )
+            ),
+            "RealtimeChunkLatentPreparationStage",
         )
-        self.add_stage(
-            WanCausalDMDRealtimeDenoisingStage(
+        self.add_stage_factory(
+            RoleType.DENOISER,
+            lambda: WanCausalDMDRealtimeDenoisingStage(
                 transformer=self.get_module("transformer"),
                 scheduler=self.get_module("scheduler"),
             ),
+            "WanCausalDMDRealtimeDenoisingStage",
         )
-        self.add_stage(
-            CausalVaeDecodingStage(
+        self.add_stage_factory(
+            RoleType.DECODER,
+            lambda: CausalVaeDecodingStage(
                 vae=self.get_module("vae"),
                 pipeline=self,
-            )
+            ),
+            "CausalVaeDecodingStage",
         )
 
 

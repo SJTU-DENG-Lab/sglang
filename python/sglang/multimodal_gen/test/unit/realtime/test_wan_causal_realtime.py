@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     SelfForcingWanRealtimeConfig,
     SelfForcingWanT2V480PConfig,
 )
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     RealtimeEvent,
     RealtimeVideoGenerationsRequest,
@@ -24,6 +24,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.generate_session 
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     get_realtime_model_adapter,
 )
+from sglang.multimodal_gen.runtime.pipelines.wan_causal_dmd_realtime_pipeline import (
+    WanCausalDMDRealtimeDenoisingStage,
+    WanCausalDMDRealtimePipeline,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import (
     CausalDMDDenoisingStage,
     CausalDMDForwardContext,
@@ -31,7 +35,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import
 from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.latent_preparation import (
     RealtimeChunkLatentPreparationStage,
 )
-from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
+from sglang.multimodal_gen.runtime.realtime.session import (
+    RealtimeSession,
+)
 from sglang.multimodal_gen.runtime.realtime.states import RealtimePromptControlState
 
 NUM_TRANSFORMER_BLOCKS = 2
@@ -52,6 +58,28 @@ def _make_realtime_stage() -> CausalDMDDenoisingStage:
     stage.sink_size = 0
     stage.transformer = SimpleNamespace(num_attention_heads=1, attention_head_dim=2)
     return stage
+
+
+def test_encoder_role_builds_only_encoder_stages_without_transformer_or_vae():
+    pipeline = WanCausalDMDRealtimePipeline.__new__(WanCausalDMDRealtimePipeline)
+    pipeline.modules = {
+        "text_encoder": object(),
+        "tokenizer": object(),
+        "scheduler": object(),
+    }
+    pipeline._disagg_role = RoleType.ENCODER
+    pipeline._stages = []
+    pipeline._stage_name_mapping = {}
+
+    pipeline.create_pipeline_stages(SimpleNamespace())
+
+    assert [stage.__class__.__name__ for stage in pipeline.stages] == [
+        "RealtimeInputValidationStage",
+        "RealtimeTextEncodingStage",
+        "DMDTimestepPreparationStage",
+        "RealtimeChunkLatentPreparationStage",
+    ]
+    assert all(stage.role_affinity == RoleType.ENCODER for stage in pipeline.stages)
 
 
 def _make_server_args() -> SimpleNamespace:
@@ -116,8 +144,8 @@ def _drive_realtime_chunks(
         assert kwargs["prepare_context_input"](chunk_latents) is chunk_latents
         return chunk_latents + 1
 
-    stage._prepare_causal_dmd_forward_context = (
-        lambda batch, server_args: _make_forward_context(latents)
+    stage._prepare_causal_dmd_forward_context = lambda batch, server_args: (
+        _make_forward_context(latents)
     )
     stage._denoise_realtime_causal_chunk = fake_denoise
 
@@ -365,3 +393,26 @@ def test_adapter_clear_state_drops_pending_prompt():
 
     assert not session.adapter_state.has_prompt()
     assert session.adapter_state.latest_sampled_event_id is None
+
+
+def test_realtime_denoising_stage_uses_the_derived_generator():
+    stage = WanCausalDMDRealtimeDenoisingStage.__new__(
+        WanCausalDMDRealtimeDenoisingStage
+    )
+    device = torch.device("cpu")
+    batch = SimpleNamespace(
+        session=None,
+        realtime_session_id="session-1",
+        realtime_chunk_size=3,
+        seeds=[7],
+        generator=None,
+    )
+
+    from_seam = stage._chunk_noise_generator(batch, device=device, start_frame=9)
+    from_helper = stage._derived_chunk_noise_generator(
+        batch, device=device, start_frame=9
+    )
+
+    assert torch.equal(
+        torch.randn(4, generator=from_seam), torch.randn(4, generator=from_helper)
+    )

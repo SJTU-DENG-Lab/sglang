@@ -12,8 +12,6 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Iterator, Literal, cast
 
 import torch
-from tqdm import tqdm
-
 from sglang.multimodal_gen.runtime.disaggregation.roles import (
     RoleType,
     filter_modules_for_role,
@@ -57,6 +55,7 @@ from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     verify_model_config_and_directory,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from tqdm import tqdm
 
 logger = init_logger(__name__)
 
@@ -260,6 +259,8 @@ class ComposedPipelineBase(ABC):
                 "GlmImagePipeline": {"vae", "transformer"},
                 "WanImageToVideoPipeline": {"vae"},
                 "WanImageToVideoDmdPipeline": {"vae"},
+                "LingBotWorldCausalDMDPipeline": {"vae"},
+                "LongLive2Pipeline": {"vae"},
                 "MOVA": {"video_vae", "audio_vae"},
                 "MOVAPipeline": {"video_vae", "audio_vae"},
             },

@@ -4,7 +4,6 @@ from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 
 import torch
-
 from sglang.multimodal_gen.runtime.layers.kvcache.causal_attention_cache import (
     CausalSelfAttentionKVCache,
     CrossAttentionKVCache,
@@ -20,6 +19,39 @@ class _Progress:
 
     def update(self):
         self.count += 1
+
+
+def test_realtime_chunk_noise_is_deterministic_per_seed_and_position():
+    stage = CausalDMDDenoisingStage.__new__(CausalDMDDenoisingStage)
+    device = torch.device("cpu")
+
+    def draw(start_frame: int, seeds: list[int] | None) -> torch.Tensor:
+        generator = stage._derived_chunk_noise_generator(
+            SimpleNamespace(seeds=seeds, generator=None),
+            device=device,
+            start_frame=start_frame,
+        )
+        return torch.randn(4, generator=generator)
+
+    assert torch.equal(draw(3, [1234]), draw(3, [1234]))
+    assert not torch.equal(draw(3, [1234]), draw(6, [1234]))
+    assert not torch.equal(draw(3, [1234]), draw(3, [4321]))
+    assert torch.equal(draw(0, None), draw(0, None))
+
+
+def test_one_shot_chunk_noise_keeps_request_generator():
+    stage = CausalDMDDenoisingStage.__new__(CausalDMDDenoisingStage)
+    request_generator = torch.Generator(device="cpu").manual_seed(11)
+    batch = SimpleNamespace(seeds=[7], generator=request_generator)
+
+    assert (
+        stage._chunk_noise_generator(
+            batch,
+            device=torch.device("cpu"),
+            start_frame=9,
+        )
+        is request_generator
+    )
 
 
 def test_causal_transformer_prepares_dit_before_forward(monkeypatch):

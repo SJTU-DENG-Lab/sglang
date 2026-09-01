@@ -3,7 +3,6 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import (
     CAUSAL_BLOCK_PROMPTS_KEY,
@@ -12,15 +11,17 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import
     CausalDMDDenoisingStage,
     expand_causal_block_prompts,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
-    ImageVAEEncodingStage,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationSpec,
-    LatentPreparationStage,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
-    TextEncodingStage,
+from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
+    CausalDMDRealtimeStageMixin,
+    RealtimeChunkLatentPreparationStage,
+    RealtimeImageVAEEncodingStage,
+    RealtimeTextEncodingStage,
+)
+from sglang.multimodal_gen.runtime.realtime.states import (
+    get_realtime_causal_dit_state,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -28,6 +29,7 @@ from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 
 logger = init_logger(__name__)
 LONG_LIVE2_DEFAULT_SCENE_CUT_PREFIX = "The scene transitions. "
+LONG_LIVE2_REALTIME_SCENE_CUT_CONDITION = "longlive2_scene_cut"
 
 
 def _latent_frame_count(batch: Req, server_args: ServerArgs) -> int:
@@ -67,7 +69,7 @@ def expand_longlive2_shot_prompts(
     )[0]
 
 
-class LongLive2TextEncodingStage(TextEncodingStage):
+class LongLive2TextEncodingStage(RealtimeTextEncodingStage):
     def build_dedup_fingerprint(self, batch: Req, server_args: ServerArgs):
         base = super().build_dedup_fingerprint(batch, server_args)
         return (
@@ -115,7 +117,7 @@ class LongLive2TextEncodingStage(TextEncodingStage):
             batch.prompt = original_prompt
 
 
-class LongLive2ImageVAEEncodingStage(ImageVAEEncodingStage):
+class LongLive2ImageVAEEncodingStage(RealtimeImageVAEEncodingStage):
     def preprocess(self, image):
         image = super().preprocess(image)
         if image.ndim == 5:
@@ -123,7 +125,7 @@ class LongLive2ImageVAEEncodingStage(ImageVAEEncodingStage):
         return image
 
 
-class LongLive2LatentPreparationStage(LatentPreparationStage):
+class LongLive2LatentPreparationStage(RealtimeChunkLatentPreparationStage):
     def get_latent_preparation_spec(
         self,
         batch: Req,
@@ -179,7 +181,10 @@ class LongLive2LatentPreparationStage(LatentPreparationStage):
         return batch
 
 
-class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
+class LongLive2CausalDenoisingStage(
+    CausalDMDRealtimeStageMixin,
+    CausalDMDDenoisingStage,
+):
     def __init__(self, transformer, scheduler) -> None:
         super().__init__(transformer, scheduler)
         self._rope_temporal_offset = 0.0
@@ -194,9 +199,56 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        if self.is_realtime_request(batch):
+            return self.forward_realtime_chunk(batch, server_args)
         return self._forward_one_shot_common(
             batch, server_args, use_cfg=self._use_cfg(batch)
         )
+
+    @staticmethod
+    def _is_realtime_scene_cut(batch: Req) -> bool:
+        condition_inputs = getattr(batch, "condition_inputs", None) or {}
+        return bool(
+            condition_inputs.get(LONG_LIVE2_REALTIME_SCENE_CUT_CONDITION, False)
+        )
+
+    @torch.no_grad()
+    def forward_realtime_chunk(
+        self,
+        batch: Req,
+        server_args: ServerArgs,
+    ) -> Req:
+        if self._use_cfg(batch):
+            raise ValueError("LongLive2 realtime generation currently requires CFG=1")
+
+        state = None
+        if getattr(batch, "session", None) is not None:
+            state = get_realtime_causal_dit_state(batch.session)
+
+        scene_cut = self._is_realtime_scene_cut(batch)
+        shot_index = 0
+        if state is not None:
+            if batch.block_idx == 0:
+                state.runtime_cache["longlive2_shot_index"] = 0
+            shot_index = int(state.runtime_cache.get("longlive2_shot_index", 0))
+            if scene_cut:
+                shot_index += 1
+                state.runtime_cache["longlive2_shot_index"] = shot_index
+                if state.crossattn_cache is not None:
+                    self._reset_crossattn_cache(state.crossattn_cache)
+
+        self._set_rope_temporal_offset(batch, shot_index)
+        self._i2v_image_latent = batch.image_latent if batch.block_idx == 0 else None
+        try:
+            batch = super().forward_realtime_chunk(batch, server_args)
+            if scene_cut and state is not None:
+                self._pin_current_chunk(
+                    state.kv_cache,
+                    int(batch.latents.shape[2]),
+                )
+            return batch
+        finally:
+            self._rope_temporal_offset = 0.0
 
     @staticmethod
     def _i2v_clamp_active(batch: Req) -> bool:
@@ -256,6 +308,8 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
         )
 
     def _multi_shot_sink_enabled(self, batch: Req) -> bool:
+        if self.is_realtime_request(batch):
+            return bool(getattr(batch, "multi_shot_sink", True)) and self.sink_size > 0
         return (
             self._block_prompt_count(batch) is not None
             and bool(getattr(batch, "multi_shot_sink", True))

@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2VConfig
 from sglang.multimodal_gen.configs.sample.longlive2 import LongLive2SamplingParams
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
 from sglang.multimodal_gen.runtime.pipelines.wan_causal_dmd_pipeline import (
     WanCausalDMDPipeline,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.longlive2 import (
     LongLive2CausalDenoisingStage,
     LongLive2ImageVAEEncodingStage,
     LongLive2LatentPreparationStage,
     LongLive2TextEncodingStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
+    CausalVaeDecodingStage,
+    RealtimeInputValidationStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
@@ -30,32 +34,51 @@ class LongLive2Pipeline(WanCausalDMDPipeline):
         )
 
     def create_pipeline_stages(self, server_args: ServerArgs) -> None:
-        self.add_stage(InputValidationStage())
-        self.add_stage(
-            LongLive2TextEncodingStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            RealtimeInputValidationStage,
+            "InputValidationStage",
+        )
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: LongLive2TextEncodingStage(
                 text_encoders=[self.get_module("text_encoder")],
                 tokenizers=[self.get_module("tokenizer")],
-            )
+            ),
+            "LongLive2TextEncodingStage",
         )
-        self.add_stage(
-            LongLive2ImageVAEEncodingStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: LongLive2ImageVAEEncodingStage(
                 vae=self.get_module("vae"),
                 component_name="vae",
-            )
+            ),
+            "LongLive2ImageVAEEncodingStage",
         )
-        self.add_stage(
-            LongLive2LatentPreparationStage(
+        self.add_stage_factory(
+            RoleType.ENCODER,
+            lambda: LongLive2LatentPreparationStage(
                 scheduler=self.get_module("scheduler"),
-                transformer=self.get_module("transformer"),
-            )
+                transformer=self.get_module("transformer", None),
+            ),
+            "LongLive2LatentPreparationStage",
         )
-        self.add_stage(
-            LongLive2CausalDenoisingStage(
+        self.add_stage_factory(
+            RoleType.DENOISER,
+            lambda: LongLive2CausalDenoisingStage(
                 transformer=self.get_module("transformer"),
                 scheduler=self.get_module("scheduler"),
             ),
+            "LongLive2CausalDenoisingStage",
         )
-        self.add_standard_decoding_stage()
+        self.add_stage_factory(
+            RoleType.DECODER,
+            lambda: CausalVaeDecodingStage(
+                vae=self.get_module("vae"),
+                pipeline=self,
+            ),
+            "DecodingStage",
+        )
 
 
 EntryClass = LongLive2Pipeline
