@@ -40,6 +40,7 @@ def _register_builtin_realtime_model_adapters() -> None:
     from sglang.multimodal_gen.configs.pipeline_configs.wan import (
         RollingForcingWanT2V480PConfig,
         SelfForcingWanRealtimeConfig,
+        WaveForcingWanT2V480PConfig,
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.lingbot_world_realtime_adapter import (
         LingBotWorldRealtimeAdapter,
@@ -55,6 +56,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.wan_self_forcing_realtime_adapter import (
         WanSelfForcingRealtimeAdapter,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.wan_wave_forcing_realtime_adapter import (
+        WanWaveForcingRealtimeAdapter,
     )
 
     register_realtime_model_adapter(
@@ -76,6 +80,10 @@ def _register_builtin_realtime_model_adapters() -> None:
     register_realtime_model_adapter(
         RollingForcingWanT2V480PConfig,
         WanRollingForcingRealtimeAdapter,
+    )
+    register_realtime_model_adapter(
+        WaveForcingWanT2V480PConfig,
+        WanWaveForcingRealtimeAdapter,
     )
     _BUILTIN_ADAPTERS_REGISTERED = True
 

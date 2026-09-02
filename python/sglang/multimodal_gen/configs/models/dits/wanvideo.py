@@ -5,6 +5,10 @@ from dataclasses import dataclass, field
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig, DiTConfig
 
+ACTIVE_WINDOW_ATTENTION_MODES = frozenset(
+    {"single_chunk", "block_causal", "full_active_window"}
+)
+
 
 @dataclass
 class WanVideoArchConfig(DiTArchConfig):
@@ -100,17 +104,21 @@ class WanVideoArchConfig(DiTArchConfig):
     local_attn_size: int = (
         -1
     )  # Window size for temporal local attention (-1 indicates global attention)
-    sink_size: int = (
-        0  # Size of the attention sink, we keep the first `sink_size` frames unchanged when rolling the KV cache
-    )
+    sink_size: int = 0  # Size of the attention sink, we keep the first `sink_size` frames unchanged when rolling the KV cache
     num_frames_per_block: int = 3
     sliding_window_num_frames: int = 21
-    rolling_forcing_attention_sink: bool = False
+    active_window_attention_mode: str = "single_chunk"
     attention_type: str = "original"
     sla_topk: float = 0.1
 
     def __post_init__(self):
         super().__post_init__()
+        if self.active_window_attention_mode not in ACTIVE_WINDOW_ATTENTION_MODES:
+            raise ValueError(
+                "active_window_attention_mode must be one of "
+                f"{sorted(ACTIVE_WINDOW_ATTENTION_MODES)}, got "
+                f"{self.active_window_attention_mode!r}"
+            )
         self.out_channels = self.out_channels or self.in_channels
         self.hidden_size = self.num_attention_heads * self.attention_head_dim
         self.num_channels_latents = self.out_channels

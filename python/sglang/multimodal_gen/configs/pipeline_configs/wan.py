@@ -333,9 +333,22 @@ class RollingForcingWanT2V480PConfig(SelfForcingWanT2V480PConfig):
         arch.num_frames_per_block = 3
         arch.sliding_window_num_frames = 21
         arch.sink_size = 3
-        arch.rolling_forcing_attention_sink = True
+        arch.active_window_attention_mode = "full_active_window"
         self.dit_config.model_class_name_override = "CausalWanTransformer3DModel"
         self.dit_config.torch_compile_mode = "default"
+
+
+@dataclass
+class WaveForcingWanT2V480PConfig(RollingForcingWanT2V480PConfig):
+    """Single-GPU Wave Forcing using the shared rolling-window executor."""
+
+    dmd_denoising_steps: list[int] | None = field(
+        default_factory=lambda: [1000, 750, 500, 250]
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.dit_config.arch_config.active_window_attention_mode = "block_causal"
 
 
 @dataclass
@@ -370,6 +383,23 @@ class SelfForcingWanRealtimeConfig(SelfForcingWanT2V480PConfig):
 @dataclass
 class RollingForcingWanRealtimeConfig(RollingForcingWanT2V480PConfig):
     """Session-aware Rolling Forcing with one emitted block per request."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.vae_config.load_encoder = False
+        self.vae_config.load_decoder = True
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
+        return ModelDeploymentConfig(
+            dit_layerwise_offload_modes=("memory",),
+            keep_resident_min_available_gb=60,
+            keep_resident_components=("dit", "text_encoder", "vae"),
+        )
+
+
+@dataclass
+class WaveForcingWanRealtimeConfig(WaveForcingWanT2V480PConfig):
+    """Session-aware Wave Forcing with one emitted block per request."""
 
     def __post_init__(self) -> None:
         super().__post_init__()

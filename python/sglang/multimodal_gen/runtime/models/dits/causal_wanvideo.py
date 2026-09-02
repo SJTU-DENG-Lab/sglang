@@ -7,14 +7,13 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    LayerwiseOffloadableModuleMixin,
+)
 from torch.nn.attention.flex_attention import (
     BlockMask,
     create_block_mask,
     flex_attention,
-)
-
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseOffloadableModuleMixin,
 )
 
 # wan 1.3B model has a weird channel / head configurations and require max-autotune to work with flexattention
@@ -24,7 +23,6 @@ flex_attention = torch.compile(
     flex_attention, dynamic=False, mode="max-autotune-no-cudagraphs"
 )
 import torch.distributed as dist
-
 from sglang.multimodal_gen.configs.models.dits import WanVideoConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.distributed import (
@@ -124,7 +122,7 @@ class CausalWanSelfAttention(nn.Module):
         num_frames_per_block: int = 3,
         sliding_window_num_frames: int = 21,
         rope_num_heads: int | None = None,
-        rolling_forcing_attention_sink: bool = False,
+        active_window_attention_mode: str = "single_chunk",
     ) -> None:
         if head_dim is None:
             assert dim % num_heads == 0
@@ -139,7 +137,7 @@ class CausalWanSelfAttention(nn.Module):
         self.num_frames_per_block = num_frames_per_block
         self.sliding_window_num_frames = sliding_window_num_frames
         self.rope_num_heads = rope_num_heads or num_heads
-        self.rolling_forcing_attention_sink = rolling_forcing_attention_sink
+        self.active_window_attention_mode = active_window_attention_mode
         self.qk_norm = qk_norm
         self.eps = eps
         self.parallel_attention = parallel_attention
@@ -166,7 +164,7 @@ class CausalWanSelfAttention(nn.Module):
         return slice(self.head_start, self.head_start + key.shape[2])
 
     @torch.compiler.disable
-    def _forward_with_rolling_forcing_sink(
+    def _forward_with_active_window(
         self,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -181,7 +179,7 @@ class CausalWanSelfAttention(nn.Module):
         post_patch_height: int,
         post_patch_width: int,
     ) -> torch.Tensor:
-        """Attend to RF's anchor, committed history, and active noisy window."""
+        """Attend to committed history and a multi-chunk denoising window."""
         if cache_start is None:
             cache_start = current_start
 
@@ -247,9 +245,10 @@ class CausalWanSelfAttention(nn.Module):
             )
 
         if local_start_index == 0:
-            return self.attn(roped_query, roped_key, v)
+            history_key = roped_key[:, :0]
+            history_value = v[:, :0]
 
-        if updating_cache:
+        elif updating_cache:
             extract_cache_start = max(0, local_end_index - max_attention_size)
             if cache_head_slice is None:
                 working_key = kv_cache.k[:, extract_cache_start:local_end_index].clone()
@@ -274,45 +273,75 @@ class CausalWanSelfAttention(nn.Module):
                 )
             return self.attn(roped_query, working_key, working_value)
 
-        query_length = roped_query.shape[1]
-        working_cache_max_length = max_attention_size - query_length - block_length
-        extract_cache_end = local_start_index
-        extract_cache_start = max(
-            block_length,
-            local_start_index - working_cache_max_length,
-        )
-        if cache_head_slice is None:
-            working_key = kv_cache.k[:, extract_cache_start:extract_cache_end]
-            working_value = kv_cache.v[:, extract_cache_start:extract_cache_end]
-            anchor_key = kv_cache.k[:, :block_length]
-            anchor_value = kv_cache.v[:, :block_length]
         else:
-            working_key = kv_cache.k[
-                :, extract_cache_start:extract_cache_end, cache_head_slice, :
-            ]
-            working_value = kv_cache.v[
-                :, extract_cache_start:extract_cache_end, cache_head_slice, :
-            ]
-            anchor_key = kv_cache.k[:, :block_length, cache_head_slice, :]
-            anchor_value = kv_cache.v[:, :block_length, cache_head_slice, :]
+            query_length = roped_query.shape[1]
+            working_cache_max_length = max_attention_size - query_length - block_length
+            extract_cache_end = local_start_index
+            extract_cache_start = max(
+                block_length,
+                local_start_index - working_cache_max_length,
+            )
+            if cache_head_slice is None:
+                working_key = kv_cache.k[:, extract_cache_start:extract_cache_end]
+                working_value = kv_cache.v[:, extract_cache_start:extract_cache_end]
+                anchor_key = kv_cache.k[:, :block_length]
+                anchor_value = kv_cache.v[:, :block_length]
+            else:
+                working_key = kv_cache.k[
+                    :, extract_cache_start:extract_cache_end, cache_head_slice, :
+                ]
+                working_value = kv_cache.v[
+                    :, extract_cache_start:extract_cache_end, cache_head_slice, :
+                ]
+                anchor_key = kv_cache.k[:, :block_length, cache_head_slice, :]
+                anchor_value = kv_cache.v[:, :block_length, cache_head_slice, :]
 
-        working_frames = working_key.shape[1] // tokens_per_frame
-        current_start_frame = current_start // tokens_per_frame
-        rope_start_frame = (
-            current_start_frame - working_frames - self.num_frames_per_block
-        )
-        anchor_key = _rope_latent_frames(
-            anchor_key,
-            num_frames=self.num_frames_per_block,
-            post_patch_height=post_patch_height,
-            post_patch_width=post_patch_width,
-            hidden_size=self.dim,
-            num_heads=self.rope_num_heads,
-            start_frame=rope_start_frame,
-        )
-        input_key = torch.cat([anchor_key, working_key, roped_key], dim=1)
-        input_value = torch.cat([anchor_value, working_value, v], dim=1)
-        return self.attn(roped_query, input_key, input_value)
+            working_frames = working_key.shape[1] // tokens_per_frame
+            current_start_frame = current_start // tokens_per_frame
+            rope_start_frame = (
+                current_start_frame - working_frames - self.num_frames_per_block
+            )
+            anchor_key = _rope_latent_frames(
+                anchor_key,
+                num_frames=self.num_frames_per_block,
+                post_patch_height=post_patch_height,
+                post_patch_width=post_patch_width,
+                hidden_size=self.dim,
+                num_heads=self.rope_num_heads,
+                start_frame=rope_start_frame,
+            )
+            history_key = torch.cat([anchor_key, working_key], dim=1)
+            history_value = torch.cat([anchor_value, working_value], dim=1)
+
+        if self.active_window_attention_mode == "full_active_window":
+            input_key = torch.cat([history_key, roped_key], dim=1)
+            input_value = torch.cat([history_value, v], dim=1)
+            return self.attn(roped_query, input_key, input_value)
+
+        if self.active_window_attention_mode != "block_causal":
+            raise RuntimeError(
+                "Unsupported multi-chunk attention mode: "
+                f"{self.active_window_attention_mode!r}"
+            )
+        if roped_query.shape[1] % block_length != 0:
+            raise ValueError(
+                "Block-causal active window length must be divisible by the "
+                f"chunk size ({block_length} tokens)"
+            )
+
+        outputs = []
+        for query_start in range(0, roped_query.shape[1], block_length):
+            active_end = query_start + block_length
+            input_key = torch.cat([history_key, roped_key[:, :active_end]], dim=1)
+            input_value = torch.cat([history_value, v[:, :active_end]], dim=1)
+            outputs.append(
+                self.attn(
+                    roped_query[:, query_start:active_end],
+                    input_key,
+                    input_value,
+                )
+            )
+        return torch.cat(outputs, dim=1)
 
     def forward(
         self,
@@ -387,13 +416,13 @@ class CausalWanSelfAttention(nn.Module):
             )[:, :, :-padded_length].transpose(2, 1)
         else:
             if (
-                self.rolling_forcing_attention_sink
+                self.active_window_attention_mode != "single_chunk"
                 and kv_cache.sink_tokens > 0
                 and tokens_per_frame is not None
                 and post_patch_height is not None
                 and post_patch_width is not None
             ):
-                return self._forward_with_rolling_forcing_sink(
+                return self._forward_with_active_window(
                     k,
                     v,
                     roped_query,
@@ -443,7 +472,7 @@ class CausalWanTransformerBlock(nn.Module):
         quant_config: QuantizationConfig | None = None,
         num_frames_per_block: int = 3,
         sliding_window_num_frames: int = 21,
-        rolling_forcing_attention_sink: bool = False,
+        active_window_attention_mode: str = "single_chunk",
     ):
         super().__init__()
 
@@ -513,7 +542,7 @@ class CausalWanTransformerBlock(nn.Module):
             num_frames_per_block=num_frames_per_block,
             sliding_window_num_frames=sliding_window_num_frames,
             rope_num_heads=num_heads,
-            rolling_forcing_attention_sink=rolling_forcing_attention_sink,
+            active_window_attention_mode=active_window_attention_mode,
         )
         self.hidden_dim = dim
         self.num_attention_heads = num_heads
@@ -779,7 +808,7 @@ class CausalWanTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                     quant_config=quant_config,
                     num_frames_per_block=config.num_frames_per_block,
                     sliding_window_num_frames=config.sliding_window_num_frames,
-                    rolling_forcing_attention_sink=config.rolling_forcing_attention_sink,
+                    active_window_attention_mode=config.active_window_attention_mode,
                 )
                 for i in range(config.num_layers)
             ]

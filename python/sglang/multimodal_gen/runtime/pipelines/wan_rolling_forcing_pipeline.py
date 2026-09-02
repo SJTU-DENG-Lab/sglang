@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-Wan Rolling Forcing pipeline for long-video causal world-model inference.
-"""
+"""Rolling-window pipelines for long-video causal world-model inference."""
 
 from __future__ import annotations
 
@@ -11,9 +9,11 @@ from typing import ClassVar
 import torch
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     RollingForcingWanT2V480PConfig,
+    WaveForcingWanT2V480PConfig,
 )
 from sglang.multimodal_gen.configs.sample.wan import (
     RollingForcingWanT2V480PSamplingParams,
+    WaveForcingWanT2V480PSamplingParams,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_self_forcing_flow_match import (
@@ -52,11 +52,11 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-def initialize_rolling_forcing_modules(
+def initialize_rolling_window_modules(
     pipeline: ComposedPipelineBase,
     server_args: ServerArgs,
 ) -> None:
-    """Install the DMD scheduler and load native RF weights where DiT exists."""
+    """Install the DMD scheduler and load the configured generator weights."""
     pcfg = server_args.pipeline_config
     pipeline.modules["scheduler"] = SelfForcingFlowMatchScheduler(
         num_inference_steps=1000,
@@ -68,18 +68,18 @@ def initialize_rolling_forcing_modules(
     transformer = pipeline.get_module("transformer")
     if transformer is None:
         if server_args.disagg_role in (RoleType.MONOLITHIC, RoleType.DENOISER):
-            raise RuntimeError("Rolling Forcing denoiser has no transformer module")
+            raise RuntimeError("Rolling-window denoiser has no transformer module")
         return
 
     checkpoint_path = pcfg.rolling_forcing_checkpoint_path
     if not checkpoint_path:
         raise ValueError(
-            "Rolling Forcing requires the native DMD generator checkpoint. "
+            "Rolling-window generation requires a DMD generator checkpoint. "
             "Set pipeline_config.rolling_forcing_checkpoint_path."
         )
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(
-            f"Rolling Forcing checkpoint not found: {checkpoint_path}"
+            f"DMD generator checkpoint not found: {checkpoint_path}"
         )
     load_rolling_forcing_generator_checkpoint(
         transformer,
@@ -88,18 +88,18 @@ def initialize_rolling_forcing_modules(
     )
 
 
-class WanRollingForcingDenoisingStage(
+class WanRollingWindowDenoisingStage(
     CausalDMDRealtimeStageMixin,
     RollingForcingDenoisingStage,
 ):
-    """Run whole-video RF or advance one session-resident RF frontier."""
+    """Run or advance a mixed-noise rolling-window frontier."""
 
     def _get_causal_dmd_scheduler(self, batch: Req, server_args: ServerArgs):
         del server_args
         scheduler = batch.scheduler
         if scheduler is None:
             raise ValueError(
-                "Rolling Forcing requires prepared DMD timesteps. "
+                "Rolling-window generation requires prepared DMD timesteps. "
                 "Ensure DMDTimestepPreparationStage runs before denoising."
             )
         return scheduler
@@ -113,7 +113,7 @@ class WanRollingForcingDenoisingStage(
     ) -> torch.Tensor:
         del server_args, scheduler
         if batch.timesteps is None:
-            raise ValueError("Rolling Forcing request has no DMD timesteps")
+            raise ValueError("Rolling-window request has no DMD timesteps")
         return batch.timesteps.to(device)
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
@@ -141,7 +141,7 @@ class WanRollingForcingPipeline(LoRAPipeline, ComposedPipelineBase):
     ]
 
     def initialize_pipeline(self, server_args: ServerArgs) -> None:
-        initialize_rolling_forcing_modules(self, server_args)
+        initialize_rolling_window_modules(self, server_args)
 
     def create_pipeline_stages(self, server_args: ServerArgs) -> None:
         self.add_stage_factory(
@@ -172,11 +172,11 @@ class WanRollingForcingPipeline(LoRAPipeline, ComposedPipelineBase):
         )
         self.add_stage_factory(
             RoleType.DENOISER,
-            lambda: WanRollingForcingDenoisingStage(
+            lambda: WanRollingWindowDenoisingStage(
                 transformer=self.get_module("transformer"),
                 scheduler=self.get_module("scheduler"),
             ),
-            "WanRollingForcingDenoisingStage",
+            "WanRollingWindowDenoisingStage",
         )
         self.add_stage_factory(
             RoleType.DECODER,
@@ -188,4 +188,12 @@ class WanRollingForcingPipeline(LoRAPipeline, ComposedPipelineBase):
         )
 
 
-EntryClass = WanRollingForcingPipeline
+class WanWaveForcingPipeline(WanRollingForcingPipeline):
+    """Single-GPU Wave Forcing on the shared rolling-window stage graph."""
+
+    pipeline_name = "WanWaveForcingPipeline"
+    pipeline_config_cls = WaveForcingWanT2V480PConfig
+    sampling_params_cls = WaveForcingWanT2V480PSamplingParams
+
+
+EntryClass = [WanRollingForcingPipeline, WanWaveForcingPipeline]

@@ -101,7 +101,7 @@ def test_rolling_forcing_config_uses_latent_frame_count():
     assert latent_frames == 81
 
 
-def test_rolling_forcing_config_enables_attention_sink():
+def test_rolling_forcing_config_uses_full_active_window_attention():
     from sglang.multimodal_gen.configs.pipeline_configs.wan import (
         RollingForcingWanT2V480PConfig,
     )
@@ -111,10 +111,25 @@ def test_rolling_forcing_config_enables_attention_sink():
     assert arch.sink_size == 3
     assert arch.num_frames_per_block == 3
     assert arch.sliding_window_num_frames == 21
-    assert arch.rolling_forcing_attention_sink is True
+    assert arch.active_window_attention_mode == "full_active_window"
     assert rf_config.dit_config.model_class_name_override == (
         "CausalWanTransformer3DModel"
     )
+
+
+def test_wave_forcing_config_reuses_window_with_block_causal_attention():
+    from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+        WaveForcingWanT2V480PConfig,
+    )
+
+    config = WaveForcingWanT2V480PConfig()
+    arch = config.dit_config.arch_config
+
+    assert config.dmd_denoising_steps == [1000, 750, 500, 250]
+    assert arch.active_window_attention_mode == "block_causal"
+    assert arch.num_frames_per_block == 3
+    assert arch.sliding_window_num_frames == 21
+    assert arch.sink_size == 3
 
 
 def test_realtime_rolling_forcing_prepares_frontier_then_one_block():
@@ -151,9 +166,7 @@ def test_rolling_forcing_latent_preparation_preserves_one_shot_length():
         RollingForcingRealtimeLatentPreparationStage,
     )
 
-    server_args = SimpleNamespace(
-        pipeline_config=RollingForcingWanT2V480PConfig()
-    )
+    server_args = SimpleNamespace(pipeline_config=RollingForcingWanT2V480PConfig())
     stage = RollingForcingRealtimeLatentPreparationStage.__new__(
         RollingForcingRealtimeLatentPreparationStage
     )
@@ -177,6 +190,27 @@ def test_realtime_pipeline_reuses_unified_stage_graph():
     )
 
 
+def test_wave_forcing_pipeline_reuses_rolling_window_stage_graph():
+    from sglang.multimodal_gen.runtime.pipelines.wan_rolling_forcing_pipeline import (
+        WanRollingForcingPipeline,
+        WanWaveForcingPipeline,
+    )
+    from sglang.multimodal_gen.runtime.pipelines.wan_rolling_forcing_realtime_pipeline import (
+        WanWaveForcingRealtimePipeline,
+    )
+
+    assert issubclass(WanWaveForcingPipeline, WanRollingForcingPipeline)
+    assert (
+        WanWaveForcingPipeline.create_pipeline_stages
+        is WanRollingForcingPipeline.create_pipeline_stages
+    )
+    assert issubclass(WanWaveForcingRealtimePipeline, WanWaveForcingPipeline)
+    assert (
+        WanWaveForcingRealtimePipeline.create_pipeline_stages
+        is WanRollingForcingPipeline.create_pipeline_stages
+    )
+
+
 def test_realtime_rolling_forcing_adapter_is_registered():
     from sglang.multimodal_gen.configs.pipeline_configs.wan import (
         RollingForcingWanRealtimeConfig,
@@ -196,6 +230,27 @@ def test_realtime_rolling_forcing_adapter_is_registered():
         server_args = SimpleNamespace(pipeline_config=config)
         adapter = get_realtime_model_adapter(server_args)
         assert isinstance(adapter, WanRollingForcingRealtimeAdapter)
+
+
+def test_realtime_wave_forcing_adapter_is_registered():
+    from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+        WaveForcingWanRealtimeConfig,
+        WaveForcingWanT2V480PConfig,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.wan_wave_forcing_realtime_adapter import (
+        WanWaveForcingRealtimeAdapter,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+        get_realtime_model_adapter,
+    )
+
+    for config in (
+        WaveForcingWanT2V480PConfig(),
+        WaveForcingWanRealtimeConfig(),
+    ):
+        server_args = SimpleNamespace(pipeline_config=config)
+        adapter = get_realtime_model_adapter(server_args)
+        assert isinstance(adapter, WanWaveForcingRealtimeAdapter)
 
 
 def test_realtime_window_emits_only_the_clean_head_block():
@@ -272,8 +327,8 @@ def test_realtime_window_accepts_dense_attention_without_metadata():
 
     stage._run_realtime_window = run_window
     committed = {}
-    stage._update_causal_context_cache = (
-        lambda *_args, **kwargs: committed.update(kwargs)
+    stage._update_causal_context_cache = lambda *_args, **kwargs: committed.update(
+        kwargs
     )
     stage._advance_realtime_causal_cache = lambda *_args, **_kwargs: None
 
