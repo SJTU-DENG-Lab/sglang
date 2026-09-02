@@ -758,6 +758,26 @@ LONGLIVE2_I2V_CI_sampling_params = replace(
     extras=dict(_REALTIME_MODEL_COMMON_EXTRAS),
 )
 
+LINGBOT_WORLD_REALTIME_CASE = DiffusionTestCase(
+    "lingbot_world_realtime_plastic_beach",
+    DiffusionServerArgs(
+        model_path="robbyant/lingbot-world-fast-diffusers",
+        modality="video",
+        num_gpus=1,
+        extras=[
+            "--pipeline-class-name LingBotWorldCausalDMDPipeline --warmup-mode off"
+        ],
+        text_encoder_cpu_offload=True,
+        env_vars={
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        },
+    ),
+    REALTIME_MODEL_sampling_params,
+    run_component_accuracy_check=False,
+    run_models_api_check=False,
+    run_t2v_input_reference_check=False,
+)
+
 TURBOWAN_I2V_sampling_params = DiffusionSamplingParams(
     prompt="The man in the picture slowly turns his head, his expression enigmatic and otherworldly. The camera performs a slow, cinematic dolly out, focusing on his face. Moody lighting, neon signs glowing in the background, shallow depth of field.",
     image_path="https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/5f/fa/56/5ffa56c2-ea1f-7a17-6bad-192ff9b6476d/825646124206.jpg/600x600bb.jpg",

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import msgspec.msgpack
 import numpy as np
 import pytest
-
 from sglang.multimodal_gen.runtime.utils.realtime_video import (
     RAW_RGB_CONTENT_TYPE,
     RAW_RGB_DELTA_GZIP_CONTENT_TYPE,
@@ -30,6 +29,7 @@ from sglang.multimodal_gen.test.server.realtime_consistency import (
 )
 from sglang.multimodal_gen.test.server.test_server_utils import get_generate_fn
 from sglang.multimodal_gen.test.server.testcase_configs import (
+    LINGBOT_WORLD_REALTIME_CASE,
     DiffusionSamplingParams,
     LONGLIVE2_I2V_CI_sampling_params,
     LONGLIVE2_T2V_CI_sampling_params,
@@ -551,13 +551,7 @@ def test_longlive2_cases_share_realtime_model_sampling_profile():
 
 
 def test_lingbot_realtime_case_is_registered_by_default():
-    from sglang.multimodal_gen.test.server.gpu_cases import ONE_GPU_CASES
-
-    case = next(
-        item
-        for item in ONE_GPU_CASES
-        if item.id == "lingbot_world_realtime_plastic_beach"
-    )
+    case = LINGBOT_WORLD_REALTIME_CASE
     assert case.id == "lingbot_world_realtime_plastic_beach"
     assert case.run_consistency_check is True
     assert case.run_perf_check is True

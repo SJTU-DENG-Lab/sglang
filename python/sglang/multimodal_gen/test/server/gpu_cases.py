@@ -3,6 +3,7 @@ from pathlib import Path
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
+    LINGBOT_WORLD_REALTIME_CASE,
     MODELOPT_FLUX1_FP8_TRANSFORMER,
     MODELOPT_FLUX1_NVFP4_TRANSFORMER,
     MODELOPT_FLUX2_FP8_TRANSFORMER,
@@ -33,7 +34,6 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     MULTI_IMAGE_TI2I_sampling_params,
     MULTI_IMAGE_TI2I_UPLOAD_sampling_params,
     PI05_ACTION_CI_sampling_params,
-    REALTIME_MODEL_sampling_params,
     SANA_VIDEO_T2V_CI_sampling_params,
     SANA_WM_TI2V_CI_sampling_params,
     T2I_sampling_params,
@@ -479,25 +479,7 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
         run_models_api_check=False,
         run_t2v_input_reference_check=False,
     ),
-    DiffusionTestCase(
-        "lingbot_world_realtime_plastic_beach",
-        DiffusionServerArgs(
-            model_path="robbyant/lingbot-world-fast-diffusers",
-            modality="video",
-            num_gpus=1,
-            extras=[
-                "--pipeline-class-name LingBotWorldCausalDMDPipeline --warmup-mode off"
-            ],
-            text_encoder_cpu_offload=True,
-            env_vars={
-                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            },
-        ),
-        REALTIME_MODEL_sampling_params,
-        run_component_accuracy_check=False,
-        run_models_api_check=False,
-        run_t2v_input_reference_check=False,
-    ),
+    LINGBOT_WORLD_REALTIME_CASE,
 ]
 
 # Skip hunyuan3d on AMD: marching_cubes surface extraction produces invalid SDF on ROCm.
