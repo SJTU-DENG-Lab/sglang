@@ -411,6 +411,13 @@ class SchedulerDisaggMixin:
         self._rdma_push_zmq = None
         self._compute_ready_queue = None
         self._recv_prefetch_thread = None
+        self._vae_service = None
+        if getattr(server_args, "enable_async_vae", False):
+            from sglang.multimodal_gen.runtime.models.vaes.pipeline.integration import (
+                initialize_service,
+            )
+
+            initialize_service(self)
 
         if self._disagg_role != RoleType.MONOLITHIC:
             self._disagg_metrics = DisaggMetrics(role=self._disagg_role.value)
@@ -444,6 +451,9 @@ class SchedulerDisaggMixin:
             max_bind_retries=5,
             same_port=True,
         )
+        if getattr(sa, "enable_async_vae", False):
+            self._pool_work_pull.setsockopt(zmq.RCVTIMEO, 100)
+
         # PUSH: send results to DiffusionServer
         self._pool_result_push, _ = get_zmq_socket(
             self.context, zmq.PUSH, sa.pool_result_endpoint, bind=False
@@ -567,7 +577,8 @@ class SchedulerDisaggMixin:
         # Rank 0 only (bg thread does ZMQ recv + load; multi-rank gets
         # scalar fields via broadcast_pyobj from the main thread).
         if self._disagg_role in (RoleType.DENOISER, RoleType.DECODER):
-            self._compute_ready_queue = queue.Queue(maxsize=4)
+            if self._compute_ready_queue is None:
+                self._compute_ready_queue = queue.Queue(maxsize=4)
             self._recv_prefetch_thread = threading.Thread(
                 target=self._recv_prefetch_loop,
                 daemon=True,
@@ -655,6 +666,8 @@ class SchedulerDisaggMixin:
             except zmq.ZMQError as e:
                 if not self._running:
                     break
+                if isinstance(e, zmq.Again):
+                    continue
                 logger.error("Transfer %s recv prefetch: ZMQ error: %s", role_name, e)
             except Exception:
                 logger.exception("Transfer %s recv prefetch: error", role_name)
@@ -1006,6 +1019,13 @@ class SchedulerDisaggMixin:
         - Non-rank-0 in multi-rank: _disagg_non_rank0_event_loop (broadcast)
         - Encoder (any rank): existing _disagg_recv_work while loop below
         """
+        if self._vae_service is not None:
+            from sglang.multimodal_gen.runtime.models.vaes.pipeline.integration import (
+                event_loop,
+            )
+
+            event_loop(self)
+            return
         role_name = self._disagg_role.value.upper()
         is_rank0 = self.gpu_id == 0
         is_multi_rank = (
@@ -1015,7 +1035,7 @@ class SchedulerDisaggMixin:
         )
         use_prefetch = self._compute_ready_queue is not None
         logger.info(
-            "Pool mode %s rank %d event loop started " "(multi_rank=%s, prefetch=%s)",
+            "Pool mode %s rank %d event loop started (multi_rank=%s, prefetch=%s)",
             role_name,
             self.gpu_id,
             is_multi_rank,
@@ -1515,6 +1535,11 @@ class SchedulerDisaggMixin:
             output_batch = self.worker.execute_forward([req])
         duration_s = time.monotonic() - start_time
 
+        self._send_decoder_output(output_batch, request_id)
+        logger.debug("Transfer DECODER: processed %s in %.2f s", request_id, duration_s)
+
+    def _send_decoder_output(self, output_batch, request_id):
+        """Shared terminal response for synchronous and asynchronous decode."""
         # Send result as raw ZMQ frames (no TRANSFER_MAGIC prefix).
         # DiffusionServer will route it through _handle_decoder_result_frames,
         # the same path as relay mode.
@@ -1549,8 +1574,6 @@ class SchedulerDisaggMixin:
                 self._disagg_metrics.record_request_failed(request_id)
             else:
                 self._disagg_metrics.record_request_complete(request_id)
-
-        logger.debug("Transfer DECODER: processed %s in %.2f s", request_id, duration_s)
 
     def _disagg_encoder_step(
         self: Scheduler,

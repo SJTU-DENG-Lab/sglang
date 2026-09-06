@@ -18,7 +18,6 @@ from typing import Any, List, Literal, Optional
 
 import addict
 import yaml
-
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
@@ -476,6 +475,8 @@ class ServerArgs(DisaggServerArgsMixin):
     disagg_mode: bool = False
     disagg_instance_id: int = 0
     disagg_max_slots_per_instance: int = 8
+    enable_async_vae: bool = False
+    vae_pipeline_parallel_size: int = 1
     disagg_transfer_redundancy: float = 1.25
     disagg_role_device: Literal["auto", "cpu", "cuda"] = "auto"
     disagg_transfer_backend: Literal["auto", "mock", "mooncake"] = "auto"
@@ -563,6 +564,12 @@ class ServerArgs(DisaggServerArgsMixin):
         self._adjust_autocast()
         auto_tuner.finalize_auto_flags()
         self.adjust_pipeline_config()
+        if self.enable_async_vae:
+            from sglang.multimodal_gen.runtime.models.vaes.pipeline.config import (
+                configure_model,
+            )
+
+            configure_model(self)
 
     def _validate_parameters(self):
         """check consistency and raise errors for invalid configs"""
@@ -1226,6 +1233,11 @@ class ServerArgs(DisaggServerArgsMixin):
                 )
 
     def _adjust_parallelism(self):
+        from sglang.multimodal_gen.runtime.models.vaes.pipeline.config import (
+            configure_parallelism,
+        )
+
+        configure_parallelism(self)
         sp_unspecified = self.sp_degree is None
         ulysses_unspecified = self.ulysses_degree is None
         ring_unspecified = self.ring_degree is None
@@ -2071,6 +2083,17 @@ class ServerArgs(DisaggServerArgsMixin):
         )
 
         ServerArgs.add_disagg_cli_args(parser)
+        parser.add_argument(
+            "--enable-async-vae",
+            action="store_true",
+            help="Use a persistent causal VAE service in the decoder role",
+        )
+        parser.add_argument(
+            "--vae-pipeline-parallel-size",
+            type=int,
+            default=1,
+            help="Number of dedicated VAE pipeline stages (requires --enable-async-vae)",
+        )
 
         # Prompt text file for batch processing
         parser.add_argument(
@@ -2401,7 +2424,7 @@ class ServerArgs(DisaggServerArgsMixin):
             type=int,
             default=None,
             choices=[0, 1],
-            help="Quantize the attention sink too (1, default) " "or keep it bf16 (0).",
+            help="Quantize the attention sink too (1, default) or keep it bf16 (0).",
         )
         parser.add_argument(
             "--kv-cache-quant-sink-keep",

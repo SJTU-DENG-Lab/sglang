@@ -643,10 +643,12 @@ def maybe_init_distributed_environment_and_model_parallel(
     dp_size: int = 1,
     distributed_init_method: str = "env://",
     dist_timeout: int | None = None,
+    pipeline_parallel_degree: int = 1,
 ):
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
     if _WORLD is not None and model_parallel_is_initialized():
+        assert get_pipeline_parallel_world_size() == pipeline_parallel_degree
         # make sure the tp and sp sizes are correct
         assert (
             get_tp_world_size() == tp_size
@@ -684,6 +686,7 @@ def maybe_init_distributed_environment_and_model_parallel(
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
         sequence_parallel_degree=sp_size,
+        pipeline_parallel_degree=pipeline_parallel_degree,
     )
 
 

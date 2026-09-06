@@ -7,10 +7,10 @@ import signal
 import sys
 import threading
 import time
+from copy import deepcopy
 
 import psutil
 import uvicorn
-
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     DiffusionServer,
 )
@@ -684,7 +684,7 @@ def launch_disagg_role(server_args: ServerArgs):
     role_type = server_args.disagg_role
     if server_args.disagg_server_addr is None:
         raise ValueError(
-            "--disagg-server-addr is required for --disagg-role " f"{role_type.value}"
+            f"--disagg-server-addr is required for --disagg-role {role_type.value}"
         )
 
     # Derive endpoints
@@ -736,6 +736,16 @@ def launch_disagg_role(server_args: ServerArgs):
     base_dict.pop("pipeline_config", None)
     role_args = ServerArgs.from_kwargs(**base_dict)
 
+    if server_args.enable_async_vae:
+        # Rebuilding role arguments must not discard the user's decode precision
+        # or other model config overrides before startup profiling.
+        role_args.pipeline_config = deepcopy(server_args.pipeline_config)
+        from sglang.multimodal_gen.runtime.models.vaes.pipeline.config import (
+            configure_model,
+        )
+
+        configure_model(role_args)
+
     # Spawn GPU worker processes
     # NOTE: All ranks must be spawned before waiting for ready signals,
     # because NCCL init_process_group blocks until all ranks connect.
@@ -785,8 +795,13 @@ def launch_disagg_role(server_args: ServerArgs):
 
     # Block until interrupted
     try:
-        for p in processes:
-            p.join()
+        while any(p.is_alive() for p in processes):
+            for p in processes:
+                p.join(timeout=0.1)
+                if p.exitcode not in (None, 0):
+                    raise RuntimeError(
+                        f"Decoder/role worker {p.name} exited with code {p.exitcode}"
+                    )
     except KeyboardInterrupt:
         logger.info("Role %s shutting down.", role_type.value)
     finally:

@@ -285,6 +285,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             dp_size=self.server_args.dp_size,
             distributed_init_method=rendezvous_addr.to_tcp(),
             dist_timeout=self.server_args.dist_timeout,
+            pipeline_parallel_degree=getattr(
+                self.server_args, "vae_pipeline_parallel_size", 1
+            ),
         )
 
         from sglang.srt.runtime_context import get_context, publish
@@ -429,8 +432,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     ),
                     log_reqs=[req],
                     return_req=False,
-                    save_output_paths=lambda output_batch, req=req: self._save_output_paths(
-                        req, output_batch
+                    save_output_paths=lambda output_batch, req=req: (
+                        self._save_output_paths(req, output_batch)
                     ),
                     error_context=f"grouped request {req.request_id}",
                     execution_start_time=group_start_time,
@@ -1223,6 +1226,9 @@ def run_scheduler_process(
     finally:
         # Clean up resources to speed up shutdown
         if "scheduler" in locals():
+            service = getattr(scheduler, "_vae_service", None)
+            if service is not None:
+                service.close()
             del scheduler
         gc.collect()
         if torch.cuda.is_initialized():

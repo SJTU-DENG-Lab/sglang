@@ -430,9 +430,7 @@ class DiffusionServer:
         does not need this routing rebuilt.
         """
         frames = encode_transfer_msg(
-            TransferReleaseRealtimeSessionMsg(
-                realtime_session_id=realtime_session_id
-            )
+            TransferReleaseRealtimeSessionMsg(realtime_session_id=realtime_session_id)
         )
         fanout = (
             (RoleType.ENCODER, self._encoder_pushes),
@@ -468,8 +466,14 @@ class DiffusionServer:
 
         logger.debug("DiffusionServer: decoder result %s", request_id)
         record = self._tracker.get(request_id)
-        if record and record.decoder_instance is not None:
+        if record is None:
+            # Duplicate/late responses must not manufacture decoder capacity.
+            return
+        if record.decoder_instance is not None:
             self._decoder_free_slots[record.decoder_instance] += 1
+        self._recycle_prealloc_slot(
+            self._transfer_state.get(request_id), RoleType.DECODER
+        )
 
         tensor_fields, scalar_fields = unpack_tensors(frames, device="cpu")
 
