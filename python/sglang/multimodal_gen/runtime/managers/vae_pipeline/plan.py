@@ -7,9 +7,6 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass
-from pathlib import Path
-
-SCHEMA_VERSION = 1
 
 
 def digest(value) -> str:
@@ -101,29 +98,3 @@ def balanced_partition(
     )
     plan.validate(n, stages)
     return plan
-
-
-def save_profile(path: Path, key: dict, profile: dict) -> None:
-    payload = {"version": SCHEMA_VERSION, "key": key, "profile": profile}
-    payload["digest"] = digest(payload)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    import os
-
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False))
-    tmp.replace(path)
-
-
-def load_profile(path: Path, key: dict) -> dict | None:
-    try:
-        payload = json.loads(path.read_text())
-        checksum = payload.pop("digest")
-        if (
-            payload["version"] != SCHEMA_VERSION
-            or payload["key"] != key
-            or digest(payload) != checksum
-        ):
-            return None
-        return payload["profile"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None

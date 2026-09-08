@@ -31,6 +31,7 @@ class StagedTransfer:
 class PendingReceive:
     request_id: str
     slot: SlotHandle
+    owns_slot: bool = True
 
 
 class DiffusionTransferManager:
@@ -256,19 +257,25 @@ class DiffusionTransferManager:
     def register_prealloc_as_receive(
         self, request_id: str, slot: "SlotHandle"
     ) -> "PendingReceive":
-        """Register a pre-allocated slot as a pending receive (fast path)."""
-        pending = PendingReceive(request_id=request_id, slot=slot)
+        """Borrow a pool-owned slot for one pending receive (fast path)."""
+        pending = PendingReceive(request_id=request_id, slot=slot, owns_slot=False)
         with self._lock:
             self._pending_receives[request_id] = pending
         return pending
 
     def free_receive_slot(self, request_id: str) -> None:
+        """Release a receive registration, freeing only request-owned storage.
+
+        Preallocated slots belong to the persistent pool and remain available
+        for later requests. Repeated release of a request is a no-op.
+        """
         with self._lock:
             pending = self._pending_receives.pop(request_id, None)
 
         if pending:
-            self._buffer.free(pending.slot)
-            logger.debug("TransferManager: freed receive slot for %s", request_id)
+            if pending.owns_slot:
+                self._buffer.free(pending.slot)
+            logger.debug("TransferManager: released receive slot for %s", request_id)
 
     def cleanup(self) -> None:
         self._engine.deregister_buffer(self._buffer.pool_data_ptr)

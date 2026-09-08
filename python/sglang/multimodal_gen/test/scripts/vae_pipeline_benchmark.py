@@ -129,6 +129,8 @@ def worker(rank, args, port):
         )
         dist.destroy_process_group()
         return
+    # Measure service initialization separately from steady-state generation.
+    service_started = time.perf_counter()
     service = VaePipelineService(
         vae,
         rank=rank,
@@ -136,12 +138,11 @@ def worker(rank, args, port):
         device=device,
         shape=(1, 16, 3, args.height // 8, args.width // 8),
         dtype=dtype,
-        model_path=args.model_path,
-        cache_dir=args.cache_dir,
         capacity=args.slots,
         timeout_s=args.timeout,
         partition=args.partition,
     )
+    service_startup_s = time.perf_counter() - service_started
     del vae
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
@@ -285,7 +286,9 @@ def worker(rank, args, port):
     if service.failed:
         raise RuntimeError(service.failed)
     rows = [None] * args.stages
-    dist.all_gather_object(rows, service.metrics(), group=service.groups[0])
+    rank_metrics = service.metrics()
+    rank_metrics["startup_s"] = service_startup_s
+    dist.all_gather_object(rows, rank_metrics, group=service.groups[0])
     if rank == 0:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -326,7 +329,6 @@ def main():
     parser.add_argument("--consumer-delay", type=float, default=0)
     parser.add_argument("--fail-rank", type=int, default=-1)
     parser.add_argument("--timeout", type=int, default=60)
-    parser.add_argument("--cache-dir", default="../.cache/vae-pp")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     with socket.socket() as sock:

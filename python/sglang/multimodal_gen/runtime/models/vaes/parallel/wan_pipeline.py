@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import inspect
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -79,8 +78,6 @@ class WanDecodeShard(nn.Module):
 
 
 class WanDecodeAdapter:
-    version = 1
-
     def __init__(self, vae):
         if not isinstance(vae, AutoencoderKLWan):
             raise TypeError("Async VAE v1 requires the native AutoencoderKLWan")
@@ -127,19 +124,6 @@ class WanDecodeAdapter:
         add("norm_out", dec.norm_out)
         add("nonlinearity", dec.nonlinearity)
         add("conv_out", dec.conv_out, True)
-
-    @property
-    def source_files(self) -> tuple[str, ...]:
-        """Include the native VAE and any installed SGLang compute wrappers."""
-        classes = {AutoencoderKLWan, DecodeUnit, type(self)}
-        for module in self.vae.modules():
-            cls = type(module)
-            if cls.__module__.startswith("sglang."):
-                classes.add(cls)
-            gate = getattr(module, "_sgl_gate", None)
-            if gate is not None and type(gate).__module__.startswith("sglang."):
-                classes.add(type(gate))
-        return tuple(sorted({inspect.getfile(cls) for cls in classes}))
 
     def shard(self, start, end, *, first, last):
         if not 0 <= start < end <= len(self.units):

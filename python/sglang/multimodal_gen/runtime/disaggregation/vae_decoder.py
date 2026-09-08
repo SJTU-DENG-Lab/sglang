@@ -6,11 +6,9 @@ from __future__ import annotations
 import queue
 import time
 from collections import deque
-from pathlib import Path
 
 import torch
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     TransferMsgType,
     decode_transfer_msg,
@@ -22,7 +20,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.vae import (
     CausalVaeDecodingStage,
 )
-from sglang.multimodal_gen.runtime.utils.precision import resolve_decode_precision
+from sglang.multimodal_gen.runtime.utils.precision import (
+    precision_to_dtype,
+    resolve_decode_precision,
+)
 from sglang.multimodal_gen.runtime.warmup_request_builder import (
     get_model_sampling_defaults,
 )
@@ -47,7 +48,16 @@ def initialize_service(scheduler):
     chunk = int(
         getattr(args.pipeline_config.dit_config.arch_config, "num_frames_per_block", 3)
     )
-    if width % 8 or height % 8 or min(width, height, chunk) <= 0:
+    vae_arch = args.pipeline_config.vae_config.arch_config
+    latent_channels = vae_arch.z_dim
+    spatial_scale = vae_arch.spatial_compression_ratio
+    if min(latent_channels, spatial_scale) <= 0:
+        raise ValueError("Invalid VAE latent geometry")
+    if (
+        width % spatial_scale
+        or height % spatial_scale
+        or min(width, height, chunk) <= 0
+    ):
         raise ValueError("Invalid Wan VAE profile shape")
     dtype = resolve_decode_precision(args, "vae")
     if dtype not in (torch.float32, torch.bfloat16):
@@ -65,15 +75,17 @@ def initialize_service(scheduler):
         rank=scheduler.gpu_id,
         size=args.vae_pipeline_parallel_size,
         device=f"cuda:{worker.local_rank}",
-        shape=(1, 16, chunk, height // 8, width // 8),
+        shape=(
+            1,
+            latent_channels,
+            chunk,
+            height // spatial_scale,
+            width // spatial_scale,
+        ),
         dtype=dtype,
-        input_dtype={
-            "bf16": torch.bfloat16,
-            "fp16": torch.float16,
-            "fp32": torch.float32,
-        }[args.pipeline_config.dit_precision],
-        model_path=args.model_paths.get("vae", args.model_path),
-        cache_dir=Path(envs.SGLANG_DIFFUSION_CACHE_ROOT) / "vae_pipeline",
+        input_dtype=precision_to_dtype(
+            args.pipeline_config.dit_precision, field_name="dit_precision"
+        ),
         capacity=args.disagg_max_slots_per_instance,
         timeout_s=args.dist_timeout or 180,
         event_sink=lambda kind, data: scheduler._compute_ready_queue.put(
@@ -87,14 +99,10 @@ def initialize_service(scheduler):
     scheduler._vae_service = service
 
 
-def release_input(scheduler, request_id, prealloc_slot_id, load_event=None):
+def release_input(scheduler, request_id, load_event=None):
     if load_event is not None:
         load_event.synchronize()
-    if prealloc_slot_id is not None:
-        with scheduler._transfer_manager._lock:
-            scheduler._transfer_manager._pending_receives.pop(request_id, None)
-    else:
-        scheduler._transfer_manager.free_receive_slot(request_id)
+    scheduler._transfer_manager.free_receive_slot(request_id)
 
 
 def event_loop(scheduler):
@@ -111,7 +119,7 @@ def event_loop(scheduler):
     shutdown = False
 
     def submit(data):
-        req, load_event, request_id, slot = data
+        req, load_event, request_id, _slot = data
         try:
             if shutdown:
                 raise ValueError("VAE decoder is shutting down")
@@ -123,9 +131,9 @@ def event_loop(scheduler):
             ticket = service.try_submit(req, load_event)
             if ticket is None:
                 return False
-            pending[request_id] = (req, slot, ticket, time.monotonic())
+            pending[request_id] = (req, ticket, time.monotonic())
         except (TypeError, ValueError, RuntimeError) as exc:
-            release_input(scheduler, request_id, slot, load_event)
+            release_input(scheduler, request_id, load_event)
             scheduler._send_decoder_output(OutputBatch(error=str(exc)), request_id)
         return True
 
@@ -149,13 +157,12 @@ def event_loop(scheduler):
                 else:
                     scheduler._handle_transfer_msg(data)
             elif kind == "vae_input_consumed":
-                item = pending.get(data.request_id)
-                if item:
-                    release_input(scheduler, data.request_id, item[1])
+                if data.request_id in pending:
+                    release_input(scheduler, data.request_id)
             elif kind == "vae_completed":
                 item = pending.pop(data.ticket.request_id, None)
                 if item is not None:
-                    req, _slot, ticket, started = item
+                    req, ticket, started = item
                     output = OutputBatch(
                         output=data.output, error=data.error, metrics=req.metrics
                     )

@@ -26,13 +26,7 @@ class DecodeShard(Protocol):
 
 
 class DecodeAdapter(Protocol):
-    version: int
     units: list[DecodeUnit]
-
-    @property
-    def source_files(self) -> tuple[str, ...]:
-        """Model implementation files affecting decode results or profiling."""
-        ...
 
     def shard(
         self, start: int, end: int, *, first: bool, last: bool

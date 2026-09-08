@@ -3,11 +3,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import statistics
-import subprocess
 from dataclasses import asdict
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -15,40 +12,22 @@ import torch.distributed as dist
 from sglang.multimodal_gen.runtime.managers.vae_pipeline.plan import (
     PartitionPlan,
     balanced_partition,
-    digest,
-    load_profile,
-    save_profile,
 )
-
-_RUNTIME_ROOT = Path(__file__).resolve().parents[2]
-_PROFILE_RUNTIME_SOURCES = (
-    "managers/vae_pipeline/service.py",
-    "managers/vae_pipeline/request_state.py",
-    "managers/vae_pipeline/plan.py",
-    "managers/vae_pipeline/profiler.py",
-    "distributed/pipeline_transport.py",
-)
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
-def profile_source_files(adapter) -> tuple[Path, ...]:
-    """Collect explicit runtime and model dependencies across package boundaries."""
-    paths = {_RUNTIME_ROOT / name for name in _PROFILE_RUNTIME_SOURCES}
-    paths.update(Path(name) for name in adapter.source_files)
-    return tuple(sorted({path.resolve() for path in paths}))
-
-
-def source_fingerprint(adapter) -> str:
-    source = hashlib.sha256()
-    for path in profile_source_files(adapter):
-        try:
-            name = path.relative_to(_RUNTIME_ROOT).as_posix()
-        except ValueError:
-            name = path.as_posix()
-        source.update(name.encode())
-        source.update(b"\0")
-        source.update(path.read_bytes())
-        source.update(b"\0")
-    return source.hexdigest()
+def _validate_homogeneous_devices(device, size, cpu_group):
+    """Rank-zero compute measurements require the same GPU model on every rank."""
+    if size == 1:
+        return
+    index = torch.device(device).index
+    if index is None:
+        index = torch.cuda.current_device()
+    name = current_platform.get_device_name(index)
+    names = [None] * size
+    dist.all_gather_object(names, name, group=cpu_group)
+    if len(set(names)) != 1:
+        raise ValueError("VAE v1 compute profiling requires homogeneous GPUs")
 
 
 def percentile(xs, p):
@@ -57,9 +36,7 @@ def percentile(xs, p):
 
 
 @torch.inference_mode()
-def measure_units(
-    adapter, shape, device, dtype, warm=4, timed=8, input_dtype=torch.bfloat16
-):
+def measure_units(adapter, shape, device, warm=4, timed=8, input_dtype=torch.bfloat16):
     shard = adapter.shard(0, len(adapter.units), first=True, last=True)
     generator = torch.Generator(device=device).manual_seed(7321)
     z = torch.randn(shape, device=device, dtype=input_dtype, generator=generator)
@@ -136,53 +113,6 @@ def measure_transfer(src, dst, group, shape, dtype, rank, device, warm=5, timed=
     return statistics.median(samples) if rank == src else None
 
 
-def profile_key(adapter, shape, dtype, rank, size, cpu_group, model_path, device):
-    props = torch.cuda.get_device_properties(device)
-    info = {
-        "name": props.name,
-        "capability": [props.major, props.minor],
-        "uuid": str(getattr(props, "uuid", device)),
-    }
-    gpus = [None] * size
-    dist.all_gather_object(gpus, info, group=cpu_group)
-    if len({g["name"] for g in gpus}) != 1:
-        raise ValueError("VAE v1 compute profiling requires homogeneous GPUs")
-    path = Path(model_path)
-    if (path / "vae").is_dir():
-        path /= "vae"
-    weights = [
-        (p.name, p.stat().st_size, p.stat().st_mtime_ns)
-        for p in sorted(path.glob("*"))
-        if p.suffix in (".json", ".safetensors")
-    ]
-    topology = ""
-    if rank == 0:
-        try:
-            topology = subprocess.check_output(
-                ["nvidia-smi", "topo", "-m"], text=True, timeout=10
-            )
-        except (OSError, subprocess.SubprocessError):
-            topology = "unavailable"
-    topo = [topology]
-    dist.broadcast_object_list(topo, src=0, group=cpu_group)
-    return {
-        "adapter": adapter.version,
-        "source": source_fingerprint(adapter),
-        "shape": list(shape),
-        "dtype": str(dtype),
-        "layout": "contiguous",
-        "quality": "lossless",
-        "compile": False,
-        "torch": torch.__version__,
-        "cuda": torch.version.cuda,
-        "cudnn": torch.backends.cudnn.version(),
-        "gpus": gpus,
-        "topology": topo[0],
-        "model_path": str(path.resolve()),
-        "weights": [list(w) for w in weights],
-    }
-
-
 def prepare_plan(
     adapter,
     shape,
@@ -190,62 +120,53 @@ def prepare_plan(
     rank,
     size,
     groups,
-    model_path,
-    cache_dir,
     device,
     input_dtype=torch.bfloat16,
 ):
+    """Measure this deployment once at startup and agree on a contiguous plan."""
     cpu, edges, result_group = groups
-    key = profile_key(adapter, shape, dtype, rank, size, cpu, model_path, device)
-    key["input_dtype"] = str(input_dtype)
-    path = Path(cache_dir) / (digest(key) + ".json")
-    packet = [load_profile(path, key) if rank == 0 else None]
+    _validate_homogeneous_devices(device, size, cpu)
+    packet = [
+        measure_units(adapter, shape, device, input_dtype=input_dtype)
+        if rank == 0
+        else None
+    ]
     dist.broadcast_object_list(packet, src=0, group=cpu)
     profile = packet[0]
-    if profile is None:
-        packet = [
-            measure_units(adapter, shape, device, dtype, input_dtype=input_dtype)
-            if rank == 0
-            else None
-        ]
-        dist.broadcast_object_list(packet, src=0, group=cpu)
-        profile = packet[0]
-        n = len(profile["names"])
-        boundary_ms = []
-        for s, group in enumerate(edges):
-            row = [0.0] * (n + 1)
-            for cut in range(1, n):
-                cost = measure_transfer(
-                    s,
-                    s + 1,
-                    group,
-                    profile["shapes"]["steady"][cut],
-                    dtype,
-                    rank,
-                    device,
-                )
-                packet = [cost if rank == s else None]
-                dist.broadcast_object_list(packet, src=s, group=cpu)
-                row[cut] = packet[0]
-            boundary_ms.append(row)
-        return_ms = 0.0
-        if size > 1:
+    n = len(profile["names"])
+    boundary_ms = []
+    for s, group in enumerate(edges):
+        row = [0.0] * (n + 1)
+        for cut in range(1, n):
             cost = measure_transfer(
-                size - 1,
-                0,
-                result_group,
-                profile["shapes"]["steady"][-1],
-                torch.float32,
+                s,
+                s + 1,
+                group,
+                profile["shapes"]["steady"][cut],
+                dtype,
                 rank,
                 device,
             )
-            packet = [cost if rank == size - 1 else None]
-            dist.broadcast_object_list(packet, src=size - 1, group=cpu)
-            return_ms = packet[0]
-        profile["boundary_ms"] = boundary_ms
-        profile["return_ms"] = return_ms
-        if rank == 0:
-            save_profile(path, key, profile)
+            packet = [cost if rank == s else None]
+            dist.broadcast_object_list(packet, src=s, group=cpu)
+            row[cut] = packet[0]
+        boundary_ms.append(row)
+    return_ms = 0.0
+    if size > 1:
+        cost = measure_transfer(
+            size - 1,
+            0,
+            result_group,
+            profile["shapes"]["steady"][-1],
+            torch.float32,
+            rank,
+            device,
+        )
+        packet = [cost if rank == size - 1 else None]
+        dist.broadcast_object_list(packet, src=size - 1, group=cpu)
+        return_ms = packet[0]
+    profile["boundary_ms"] = boundary_ms
+    profile["return_ms"] = return_ms
     plan = balanced_partition(
         profile["unit_ms"],
         size,

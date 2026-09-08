@@ -887,20 +887,14 @@ class SchedulerDisaggMixin:
 
                 if msg_type == "transfer_compute":
                     # Load already done by recv thread
-                    req, load_event, request_id, prealloc_slot_id = data
+                    req, load_event, request_id, _prealloc_slot_id = data
                     # Wait for load to complete on compute stream
                     if load_event is not None:
                         torch.get_device_module().current_stream().wait_event(
                             load_event
                         )
                     # Now safe to free the receive slot
-                    if prealloc_slot_id is not None:
-                        with self._transfer_manager._lock:
-                            self._transfer_manager._pending_receives.pop(
-                                request_id, None
-                            )
-                    else:
-                        self._transfer_manager.free_receive_slot(request_id)
+                    self._transfer_manager.free_receive_slot(request_id)
                     # Broadcast the full Req (scalar + tensor fields) to
                     # non-rank-0 ranks. Tensors ride NCCL on the SP/CFG/TP
                     # groups so downstream REPLICATED stages (e.g. denoising)
@@ -1312,12 +1306,7 @@ class SchedulerDisaggMixin:
             torch.get_device_module().current_stream().wait_event(load_event)
 
         # 5. Free receive slot after load completes (data is on compute GPU)
-        if prealloc_slot_id is not None:
-            # Pre-allocated slot: just remove from pending receives, don't free buffer
-            with self._transfer_manager._lock:
-                self._transfer_manager._pending_receives.pop(request_id, None)
-        else:
-            self._transfer_manager.free_receive_slot(request_id)
+        self._transfer_manager.free_receive_slot(request_id)
 
         # 6. In multi-rank mode, broadcast the fully-loaded Req to the other
         # ranks so REPLICATED stages see identical inputs everywhere. See

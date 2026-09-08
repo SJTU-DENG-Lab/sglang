@@ -54,8 +54,6 @@ class VaePipelineService:
         device,
         shape,
         dtype,
-        model_path,
-        cache_dir,
         capacity,
         timeout_s=180,
         event_sink=None,
@@ -91,8 +89,6 @@ class VaePipelineService:
             rank,
             size,
             self.groups,
-            model_path,
-            cache_dir,
             self.device,
             input_dtype=input_dtype,
         )

@@ -6,8 +6,6 @@ import pytest
 
 from sglang.multimodal_gen.runtime.managers.vae_pipeline.plan import (
     balanced_partition,
-    load_profile,
-    save_profile,
 )
 from sglang.multimodal_gen.runtime.managers.vae_pipeline.request_state import Admission
 
@@ -37,15 +35,6 @@ def test_plan_matches_exhaustive_search_with_link_costs(stages):
 def test_invalid_plans_rejected(costs, stages):
     with pytest.raises(ValueError):
         balanced_partition(costs, stages)
-
-
-def test_profile_signature_and_corruption(tmp_path):
-    path = tmp_path / "profile.json"
-    save_profile(path, {"shape": [1, 16, 3, 60, 104]}, {"unit_ms": [1, 2]})
-    assert load_profile(path, {"shape": [1, 16, 3, 60, 104]}) == {"unit_ms": [1, 2]}
-    assert load_profile(path, {"shape": [1, 16, 3, 90, 160]}) is None
-    path.write_text(path.read_text().replace("2\n", "9\n"))
-    assert load_profile(path, {"shape": [1, 16, 3, 60, 104]}) is None
 
 
 def test_capacity_retry_does_not_advance_session():
@@ -89,106 +78,118 @@ def test_order_reset_and_drain():
         state.accept("s", "c", 1)
 
 
-@pytest.mark.parametrize(
-    "changed_file",
-    [
-        "managers/vae_pipeline/service.py",
-        "distributed/pipeline_transport.py",
-        "models/vaes/wanvae.py",
-    ],
-)
-def test_source_fingerprint_invalidates_cross_directory_dependencies(
-    tmp_path, monkeypatch, changed_file
-):
+def _stub_startup_measurements(monkeypatch, stages):
     from types import SimpleNamespace
+
+    import torch
 
     from sglang.multimodal_gen.runtime.managers.vae_pipeline import profiler
 
-    names = set(profiler._PROFILE_RUNTIME_SOURCES) | {
-        "models/vaes/wanvae.py",
-        changed_file,
-    }
-    for name in names:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"# original {name}\n")
-    monkeypatch.setattr(profiler, "_RUNTIME_ROOT", tmp_path)
-    adapter = SimpleNamespace(source_files=(str(tmp_path / "models/vaes/wanvae.py"),))
-    before = profiler.source_fingerprint(adapter)
-    cache_path = tmp_path / "profile.json"
-    save_profile(cache_path, {"source": before}, {"unit_ms": [1, 2]})
+    calls = {"units": [], "transfers": []}
+    last_transfer = [None]
+    adapter = SimpleNamespace(units=[SimpleNamespace(name=n) for n in ("a", "b", "c")])
+    shapes = [
+        [1, 16, 1, 2, 2],
+        [1, 8, 1, 2, 2],
+        [1, 4, 2, 2, 2],
+        [1, 3, 4, 2, 2],
+    ]
 
-    path = tmp_path / changed_file
-    original = path.read_text()
-    path.write_text(original + "# implementation changed\n")
-    after = profiler.source_fingerprint(adapter)
-    assert after != before
-    assert load_profile(cache_path, {"source": after}) is None
+    def measure_units(model, shape, device, *, input_dtype):
+        calls["units"].append((model, shape, device, input_dtype))
+        scale = float(len(calls["units"]))
+        return {
+            "names": [unit.name for unit in model.units],
+            "unit_ms": [scale, 2 * scale, 3 * scale],
+            "prelude_ms": 0.1,
+            "epilogue_ms": 0.2,
+            "shapes": {"first": shapes, "steady": shapes},
+        }
 
-    path.write_text(original)
-    assert profiler.source_fingerprint(adapter) == before
-    assert load_profile(cache_path, {"source": before}) == {"unit_ms": [1, 2]}
+    def measure_transfer(src, dst, group, shape, dtype, rank, device):
+        calls["transfers"].append((src, dst, group, shape, dtype))
+        last_transfer[0] = len(calls["transfers"]) / 100
+        return last_transfer[0] if rank == src else None
 
+    def broadcast(packet, *, src, group):
+        if packet[0] is None:
+            assert src != 0
+            packet[0] = last_transfer[0]
 
-def test_source_fingerprint_is_stable_with_reordered_duplicate_model_files(tmp_path):
-    from types import SimpleNamespace
+    def gather(names, name, *, group):
+        names[:] = [name] * stages
 
-    from sglang.multimodal_gen.runtime.managers.vae_pipeline.profiler import (
-        profile_source_files,
-        source_fingerprint,
+    monkeypatch.setattr(profiler, "measure_units", measure_units)
+    monkeypatch.setattr(profiler, "measure_transfer", measure_transfer)
+    monkeypatch.setattr(profiler.dist, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(profiler.dist, "all_gather_object", gather)
+    monkeypatch.setattr(
+        profiler.current_platform, "get_device_name", lambda index: "GPU-A"
     )
-
-    a, b = tmp_path / "adapter.py", tmp_path / "model.py"
-    a.write_text("# adapter\n")
-    b.write_text("# model\n")
-    adapter = SimpleNamespace(source_files=(str(a), str(b)))
-    before = source_fingerprint(adapter)
-    adapter.source_files = (str(b), str(a), str(b))
-    assert source_fingerprint(adapter) == before
-
-    files = profile_source_files(adapter)
-    assert len(files) == len(set(files))
-    assert all(path.is_file() for path in files)
-    assert any(
-        path.as_posix().endswith("/distributed/pipeline_transport.py") for path in files
+    kwargs = dict(
+        adapter=adapter,
+        shape=(1, 16, 3, 8, 8),
+        dtype=torch.bfloat16,
+        rank=0,
+        size=stages,
+        groups=("metadata", [f"edge-{i}" for i in range(stages - 1)], "result"),
+        device=torch.device("cuda:0"),
+        input_dtype=torch.float16,
     )
-    assert any(
-        path.as_posix().endswith("/managers/vae_pipeline/service.py") for path in files
-    )
+    return profiler, kwargs, calls
 
 
-def test_wan_profile_sources_include_installed_wrapper_and_gate():
-    import inspect
-    from pathlib import Path
+@pytest.mark.parametrize("stages", [1, 2])
+def test_each_startup_uses_fresh_compute_and_link_measurements(monkeypatch, stages):
+    import torch
 
-    from torch import nn
+    profiler, kwargs, calls = _stub_startup_measurements(monkeypatch, stages)
+    first_plan, first = profiler.prepare_plan(**kwargs)
+    second_plan, second = profiler.prepare_plan(**kwargs)
 
-    from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
-    from sglang.multimodal_gen.runtime.models.vaes.parallel.pipeline import DecodeUnit
-    from sglang.multimodal_gen.runtime.models.vaes.parallel.wan_pipeline import (
-        WanDecodeAdapter,
-    )
-    from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
-        FusedWanRMSNormSiLU,
-    )
-    from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
-        AutoencoderKLWan,
-        WanRMS_norm,
-    )
+    assert len(calls["units"]) == 2
+    assert first["unit_ms"] == [1.0, 2.0, 3.0]
+    assert second["unit_ms"] == [2.0, 4.0, 6.0]
+    assert first_plan.digest != second_plan.digest
+    assert all(call[-1] == torch.float16 for call in calls["units"])
+    assert len(calls["transfers"]) == 2 * ((stages - 1) * 2 + int(stages > 1))
+    if stages == 1:
+        assert second["boundary_ms"] == [] and second["return_ms"] == 0.0
+    else:
+        transfers = calls["transfers"][:3]
+        assert [call[:3] for call in transfers] == [
+            (0, 1, "edge-0"),
+            (0, 1, "edge-0"),
+            (1, 0, "result"),
+        ]
+        assert [call[-1] for call in transfers] == [
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.float32,
+        ]
 
-    # Source discovery must account for load-time rewrites without allocating
-    # a complete VAE or creating a CUDA context.
-    adapter = object.__new__(WanDecodeAdapter)
-    adapter.vae = nn.Module()
-    adapter.vae.norm = FusedWanRMSNormSiLU(
-        WanRMS_norm(4, images=False), VaeFastPathGate()
-    )
-    files = {Path(path).resolve() for path in adapter.source_files}
-    for cls in (
-        DecodeUnit,
-        WanDecodeAdapter,
-        AutoencoderKLWan,
-        FusedWanRMSNormSiLU,
-        VaeFastPathGate,
-    ):
-        assert Path(inspect.getfile(cls)).resolve() in files
+
+def test_heterogeneous_gpus_rejected_before_measurement(monkeypatch):
+    profiler, kwargs, calls = _stub_startup_measurements(monkeypatch, 2)
+
+    def gather(names, name, *, group):
+        names[:] = ["GPU-A", "GPU-B"]
+
+    monkeypatch.setattr(profiler.dist, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="homogeneous GPUs"):
+        profiler.prepare_plan(**kwargs)
+    assert calls == {"units": [], "transfers": []}
+
+
+def test_startup_rejects_a_different_partition_digest(monkeypatch):
+    profiler, kwargs, _ = _stub_startup_measurements(monkeypatch, 2)
+    original_broadcast = profiler.dist.broadcast_object_list
+
+    def broadcast(packet, **kwargs):
+        original_broadcast(packet, **kwargs)
+        if isinstance(packet[0], dict) and "cuts" in packet[0]:
+            packet[0]["stage_ms"] = [value + 1 for value in packet[0]["stage_ms"]]
+
+    monkeypatch.setattr(profiler.dist, "broadcast_object_list", broadcast)
+    with pytest.raises(RuntimeError, match="partition digest"):
+        profiler.prepare_plan(**kwargs)
