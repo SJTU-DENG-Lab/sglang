@@ -18,6 +18,7 @@ from typing import Any, List, Literal, Optional
 
 import addict
 import yaml
+
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
@@ -565,7 +566,7 @@ class ServerArgs(DisaggServerArgsMixin):
         auto_tuner.finalize_auto_flags()
         self.adjust_pipeline_config()
         if self.enable_async_vae:
-            from sglang.multimodal_gen.runtime.models.vaes.pipeline.config import (
+            from sglang.multimodal_gen.runtime.server_args.vae_pipeline import (
                 configure_model,
             )
 
@@ -1233,7 +1234,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 )
 
     def _adjust_parallelism(self):
-        from sglang.multimodal_gen.runtime.models.vaes.pipeline.config import (
+        from sglang.multimodal_gen.runtime.server_args.vae_pipeline import (
             configure_parallelism,
         )
 
@@ -2083,17 +2084,11 @@ class ServerArgs(DisaggServerArgsMixin):
         )
 
         ServerArgs.add_disagg_cli_args(parser)
-        parser.add_argument(
-            "--enable-async-vae",
-            action="store_true",
-            help="Use a persistent causal VAE service in the decoder role",
+        from sglang.multimodal_gen.runtime.server_args.vae_pipeline import (
+            add_cli_args as add_vae_pipeline_cli_args,
         )
-        parser.add_argument(
-            "--vae-pipeline-parallel-size",
-            type=int,
-            default=1,
-            help="Number of dedicated VAE pipeline stages (requires --enable-async-vae)",
-        )
+
+        add_vae_pipeline_cli_args(parser, ServerArgs)
 
         # Prompt text file for batch processing
         parser.add_argument(

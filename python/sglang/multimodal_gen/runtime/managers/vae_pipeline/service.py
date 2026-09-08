@@ -13,20 +13,21 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.distributed as dist
 import zmq
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.adapter import create_adapter
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.profiler import (
-    create_groups,
-    prepare_plan,
-)
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.protocol import (
-    Admission,
-    Ticket,
-)
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.transport import (
+
+from sglang.multimodal_gen.runtime.distributed.pipeline_transport import (
     Received,
     TensorChannel,
     bind_endpoint,
+    create_pipeline_groups,
 )
+from sglang.multimodal_gen.runtime.managers.vae_pipeline.profiler import (
+    prepare_plan,
+)
+from sglang.multimodal_gen.runtime.managers.vae_pipeline.request_state import (
+    Admission,
+    Ticket,
+)
+from sglang.multimodal_gen.runtime.models.vaes.parallel.pipeline import create_adapter
 
 
 @dataclass
@@ -81,7 +82,7 @@ class VaePipelineService:
         self.drains = {}
         self.timing = deque(maxlen=2048)
         self.context = zmq.Context()
-        self.groups = create_groups(size, timeout_s)
+        self.groups = create_pipeline_groups(size, timeout_s)
         adapter = create_adapter(vae)
         self.plan, self.profile = prepare_plan(
             adapter,
@@ -96,7 +97,7 @@ class VaePipelineService:
             input_dtype=input_dtype,
         )
         if partition == "equal":
-            from sglang.multimodal_gen.runtime.models.vaes.pipeline.plan import (
+            from sglang.multimodal_gen.runtime.managers.vae_pipeline.plan import (
                 PartitionPlan,
             )
 
@@ -255,7 +256,9 @@ class VaePipelineService:
                 f"VAE input must be on {self.device}, got {req.latents.device}"
             )
         if req.latents.dtype != self.input_dtype:
-            raise ValueError(f"VAE input dtype must match its startup profile: {self.input_dtype}")
+            raise ValueError(
+                f"VAE input dtype must match its startup profile: {self.input_dtype}"
+            )
         if load_event is None:
             load_event = torch.cuda.Event()
             load_event.record(torch.cuda.current_stream(self.device))

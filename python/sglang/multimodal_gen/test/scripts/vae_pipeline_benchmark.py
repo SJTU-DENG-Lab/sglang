@@ -19,10 +19,11 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.runtime import (
+
+from sglang.multimodal_gen.runtime.managers.vae_pipeline.service import (
     VaePipelineService,
 )
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.wan import load_wan_vae
+from sglang.multimodal_gen.test.vae_utils import load_wan_vae
 
 
 def latent(args, session, chunk, device):

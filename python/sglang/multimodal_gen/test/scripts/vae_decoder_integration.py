@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 import torch.multiprocessing as mp
 import zmq
+
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import unpack_tensors
 from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     TransferAllocMsg,
@@ -24,12 +25,12 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     encode_transfer_msg,
     is_transfer_message,
 )
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.wan import load_wan_vae
 from sglang.multimodal_gen.runtime.utils.realtime_video import (
     RAW_FRAME_BATCH_SIZES_FIELD,
     RAW_FRAME_TENSOR_FIELD,
     unpack_raw_frame_batches,
 )
+from sglang.multimodal_gen.test.vae_utils import load_wan_vae
 
 
 class ReadyWriter:

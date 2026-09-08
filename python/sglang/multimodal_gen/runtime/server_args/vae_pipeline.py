@@ -4,6 +4,22 @@
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 
 
+def add_cli_args(parser, defaults):
+    """Register VAE pipeline flags using ServerArgs' declared defaults."""
+    parser.add_argument(
+        "--enable-async-vae",
+        action="store_true",
+        default=defaults.enable_async_vae,
+        help="Use a persistent causal VAE service in the decoder role",
+    )
+    parser.add_argument(
+        "--vae-pipeline-parallel-size",
+        type=int,
+        default=defaults.vae_pipeline_parallel_size,
+        help="Number of dedicated VAE pipeline stages (requires --enable-async-vae)",
+    )
+
+
 def configure_parallelism(args):
     enabled = getattr(args, "enable_async_vae", False)
     size = getattr(args, "vae_pipeline_parallel_size", 1)

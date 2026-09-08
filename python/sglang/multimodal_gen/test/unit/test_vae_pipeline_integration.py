@@ -5,14 +5,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
 from sglang.multimodal_gen.runtime.disaggregation import orchestrator
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.config import (
-    configure_parallelism,
-)
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.protocol import Admission
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.runtime import (
+from sglang.multimodal_gen.runtime.managers.vae_pipeline.request_state import Admission
+from sglang.multimodal_gen.runtime.managers.vae_pipeline.service import (
     VaePipelineService,
+)
+from sglang.multimodal_gen.runtime.server_args.vae_pipeline import (
+    configure_parallelism,
 )
 
 
@@ -128,6 +129,7 @@ def test_decoder_result_recycles_preallocation_and_credit_only_once(monkeypatch)
 
 def test_cpu_rgb_tensors_pack_without_npu_extension():
     import torch
+
     from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
         pack_tensors,
         unpack_tensors,

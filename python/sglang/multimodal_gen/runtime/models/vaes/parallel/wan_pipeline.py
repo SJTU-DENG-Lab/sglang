@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import inspect
 from copy import deepcopy
+from dataclasses import dataclass
 
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.adapter import DecodeUnit
+from torch import nn
+
+from sglang.multimodal_gen.runtime.models.vaes.parallel.pipeline import DecodeUnit
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     AutoencoderKLWan,
     WanCausalConv3d,
@@ -15,7 +19,12 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     feat_idx,
     forward_context,
 )
-from torch import nn
+
+
+@dataclass
+class WanDecodeUnit(DecodeUnit):
+    cache_slots: int
+    cached_conv: bool = False
 
 
 class WanDecodeShard(nn.Module):
@@ -96,7 +105,7 @@ class WanDecodeAdapter:
                 isinstance(m, WanCausalConv3d) and m.kernel_size[0] > 1
                 for m in module.modules()
             )
-            self.units.append(DecodeUnit(name, module, slots, cached_conv))
+            self.units.append(WanDecodeUnit(name, module, slots, cached_conv))
 
         add("conv_in", dec.conv_in, True)
         add("mid.resnets.0", dec.mid_block.resnets[0])
@@ -119,40 +128,20 @@ class WanDecodeAdapter:
         add("nonlinearity", dec.nonlinearity)
         add("conv_out", dec.conv_out, True)
 
+    @property
+    def source_files(self) -> tuple[str, ...]:
+        """Include the native VAE and any installed SGLang compute wrappers."""
+        classes = {AutoencoderKLWan, DecodeUnit, type(self)}
+        for module in self.vae.modules():
+            cls = type(module)
+            if cls.__module__.startswith("sglang."):
+                classes.add(cls)
+            gate = getattr(module, "_sgl_gate", None)
+            if gate is not None and type(gate).__module__.startswith("sglang."):
+                classes.add(type(gate))
+        return tuple(sorted({inspect.getfile(cls) for cls in classes}))
+
     def shard(self, start, end, *, first, last):
         if not 0 <= start < end <= len(self.units):
             raise ValueError("VAE shard must own a non-empty unit interval")
         return WanDecodeShard(self.units[start:end], self.vae, first=first, last=last)
-
-
-def load_wan_vae(model_path, device, dtype):
-    """Small test-driver loader; production uses SGLang's VAELoader."""
-    import json
-    from pathlib import Path
-
-    from safetensors.torch import load_file
-    from sglang.multimodal_gen.configs.models.vaes import WanVAEConfig
-
-    path = Path(model_path)
-    if (path / "vae").is_dir():
-        path = path / "vae"
-    config = WanVAEConfig()
-    arch = json.loads((path / "config.json").read_text())
-    arch.pop("_class_name", None)
-    arch.pop("_diffusers_version", None)
-    config.update_model_arch(arch)
-    config.post_init()
-    config.load_encoder = False
-    config.load_decoder = True
-    config.use_parallel_decode = False
-    config.use_parallel_encode = False
-    vae = AutoencoderKLWan(config).eval().requires_grad_(False)
-    weights = {}
-    for f in sorted(path.glob("*.safetensors")):
-        weights.update(load_file(str(f)))
-    if not weights:
-        raise FileNotFoundError(f"No VAE safetensors in {path}")
-    expected = vae.state_dict()
-    selected = {k: v for k, v in weights.items() if k in expected}
-    vae.load_state_dict(selected, strict=True)
-    return vae.to(device=device, dtype=dtype)

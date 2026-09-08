@@ -11,6 +11,7 @@ from copy import deepcopy
 
 import psutil
 import uvicorn
+
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     DiffusionServer,
 )
@@ -740,7 +741,7 @@ def launch_disagg_role(server_args: ServerArgs):
         # Rebuilding role arguments must not discard the user's decode precision
         # or other model config overrides before startup profiling.
         role_args.pipeline_config = deepcopy(server_args.pipeline_config)
-        from sglang.multimodal_gen.runtime.models.vaes.pipeline.config import (
+        from sglang.multimodal_gen.runtime.server_args.vae_pipeline import (
             configure_model,
         )
 

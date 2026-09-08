@@ -13,10 +13,26 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 import zmq
+
+
+def create_pipeline_groups(size, timeout_s=180):
+    timeout = timedelta(seconds=timeout_s)
+    cpu = dist.new_group(list(range(size)), backend="gloo", timeout=timeout)
+    edges = [
+        dist.new_group([i, i + 1], backend="nccl", timeout=timeout)
+        for i in range(size - 1)
+    ]
+    result = (
+        dist.new_group([0, size - 1], backend="nccl", timeout=timeout)
+        if size > 1
+        else None
+    )
+    return cpu, edges, result
 
 
 @dataclass

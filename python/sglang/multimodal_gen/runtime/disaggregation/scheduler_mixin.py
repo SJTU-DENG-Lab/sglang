@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 import zmq
+
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
@@ -413,7 +414,7 @@ class SchedulerDisaggMixin:
         self._recv_prefetch_thread = None
         self._vae_service = None
         if getattr(server_args, "enable_async_vae", False):
-            from sglang.multimodal_gen.runtime.models.vaes.pipeline.integration import (
+            from sglang.multimodal_gen.runtime.disaggregation.vae_decoder import (
                 initialize_service,
             )
 
@@ -1020,7 +1021,7 @@ class SchedulerDisaggMixin:
         - Encoder (any rank): existing _disagg_recv_work while loop below
         """
         if self._vae_service is not None:
-            from sglang.multimodal_gen.runtime.models.vaes.pipeline.integration import (
+            from sglang.multimodal_gen.runtime.disaggregation.vae_decoder import (
                 event_loop,
             )
 

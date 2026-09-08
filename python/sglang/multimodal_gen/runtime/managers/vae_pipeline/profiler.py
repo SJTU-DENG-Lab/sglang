@@ -7,12 +7,12 @@ import hashlib
 import statistics
 import subprocess
 from dataclasses import asdict
-from datetime import timedelta
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.plan import (
+
+from sglang.multimodal_gen.runtime.managers.vae_pipeline.plan import (
     PartitionPlan,
     balanced_partition,
     digest,
@@ -20,20 +20,35 @@ from sglang.multimodal_gen.runtime.models.vaes.pipeline.plan import (
     save_profile,
 )
 
+_RUNTIME_ROOT = Path(__file__).resolve().parents[2]
+_PROFILE_RUNTIME_SOURCES = (
+    "managers/vae_pipeline/service.py",
+    "managers/vae_pipeline/request_state.py",
+    "managers/vae_pipeline/plan.py",
+    "managers/vae_pipeline/profiler.py",
+    "distributed/pipeline_transport.py",
+)
 
-def create_groups(size, timeout_s=180):
-    timeout = timedelta(seconds=timeout_s)
-    cpu = dist.new_group(list(range(size)), backend="gloo", timeout=timeout)
-    edges = [
-        dist.new_group([i, i + 1], backend="nccl", timeout=timeout)
-        for i in range(size - 1)
-    ]
-    result = (
-        dist.new_group([0, size - 1], backend="nccl", timeout=timeout)
-        if size > 1
-        else None
-    )
-    return cpu, edges, result
+
+def profile_source_files(adapter) -> tuple[Path, ...]:
+    """Collect explicit runtime and model dependencies across package boundaries."""
+    paths = {_RUNTIME_ROOT / name for name in _PROFILE_RUNTIME_SOURCES}
+    paths.update(Path(name) for name in adapter.source_files)
+    return tuple(sorted({path.resolve() for path in paths}))
+
+
+def source_fingerprint(adapter) -> str:
+    source = hashlib.sha256()
+    for path in profile_source_files(adapter):
+        try:
+            name = path.relative_to(_RUNTIME_ROOT).as_posix()
+        except ValueError:
+            name = path.as_posix()
+        source.update(name.encode())
+        source.update(b"\0")
+        source.update(path.read_bytes())
+        source.update(b"\0")
+    return source.hexdigest()
 
 
 def percentile(xs, p):
@@ -42,7 +57,9 @@ def percentile(xs, p):
 
 
 @torch.inference_mode()
-def measure_units(adapter, shape, device, dtype, warm=4, timed=8, input_dtype=torch.bfloat16):
+def measure_units(
+    adapter, shape, device, dtype, warm=4, timed=8, input_dtype=torch.bfloat16
+):
     shard = adapter.shard(0, len(adapter.units), first=True, last=True)
     generator = torch.Generator(device=device).manual_seed(7321)
     z = torch.randn(shape, device=device, dtype=input_dtype, generator=generator)
@@ -138,9 +155,6 @@ def profile_key(adapter, shape, dtype, rank, size, cpu_group, model_path, device
         for p in sorted(path.glob("*"))
         if p.suffix in (".json", ".safetensors")
     ]
-    source = hashlib.sha256()
-    for p in sorted(Path(__file__).parent.glob("*.py")):
-        source.update(p.read_bytes())
     topology = ""
     if rank == 0:
         try:
@@ -153,7 +167,7 @@ def profile_key(adapter, shape, dtype, rank, size, cpu_group, model_path, device
     dist.broadcast_object_list(topo, src=0, group=cpu_group)
     return {
         "adapter": adapter.version,
-        "source": source.hexdigest(),
+        "source": source_fingerprint(adapter),
         "shape": list(shape),
         "dtype": str(dtype),
         "layout": "contiguous",
@@ -170,7 +184,16 @@ def profile_key(adapter, shape, dtype, rank, size, cpu_group, model_path, device
 
 
 def prepare_plan(
-    adapter, shape, dtype, rank, size, groups, model_path, cache_dir, device, input_dtype=torch.bfloat16
+    adapter,
+    shape,
+    dtype,
+    rank,
+    size,
+    groups,
+    model_path,
+    cache_dir,
+    device,
+    input_dtype=torch.bfloat16,
 ):
     cpu, edges, result_group = groups
     key = profile_key(adapter, shape, dtype, rank, size, cpu, model_path, device)
@@ -180,7 +203,11 @@ def prepare_plan(
     dist.broadcast_object_list(packet, src=0, group=cpu)
     profile = packet[0]
     if profile is None:
-        packet = [measure_units(adapter, shape, device, dtype, input_dtype=input_dtype) if rank == 0 else None]
+        packet = [
+            measure_units(adapter, shape, device, dtype, input_dtype=input_dtype)
+            if rank == 0
+            else None
+        ]
         dist.broadcast_object_list(packet, src=0, group=cpu)
         profile = packet[0]
         n = len(profile["names"])

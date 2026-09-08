@@ -14,8 +14,6 @@ from torch import nn
 class DecodeUnit:
     name: str
     module: nn.Module
-    cache_slots: int
-    cached_conv: bool = False
 
 
 class DecodeShard(Protocol):
@@ -31,6 +29,11 @@ class DecodeAdapter(Protocol):
     version: int
     units: list[DecodeUnit]
 
+    @property
+    def source_files(self) -> tuple[str, ...]:
+        """Model implementation files affecting decode results or profiling."""
+        ...
+
     def shard(
         self, start: int, end: int, *, first: bool, last: bool
     ) -> DecodeShard: ...
@@ -38,6 +41,8 @@ class DecodeAdapter(Protocol):
 
 def create_adapter(vae) -> DecodeAdapter:
     """Adapter selection is the only model-specific entry into the runtime."""
-    from sglang.multimodal_gen.runtime.models.vaes.pipeline.wan import WanDecodeAdapter
+    from sglang.multimodal_gen.runtime.models.vaes.parallel.wan_pipeline import (
+        WanDecodeAdapter,
+    )
 
     return WanDecodeAdapter(vae)

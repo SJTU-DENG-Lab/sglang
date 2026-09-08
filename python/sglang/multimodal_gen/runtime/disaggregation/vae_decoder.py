@@ -9,12 +9,13 @@ from collections import deque
 from pathlib import Path
 
 import torch
+
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     TransferMsgType,
     decode_transfer_msg,
 )
-from sglang.multimodal_gen.runtime.models.vaes.pipeline.runtime import (
+from sglang.multimodal_gen.runtime.managers.vae_pipeline.service import (
     VaePipelineService,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
@@ -66,9 +67,11 @@ def initialize_service(scheduler):
         device=f"cuda:{worker.local_rank}",
         shape=(1, 16, chunk, height // 8, width // 8),
         dtype=dtype,
-        input_dtype={"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[
-            args.pipeline_config.dit_precision
-        ],
+        input_dtype={
+            "bf16": torch.bfloat16,
+            "fp16": torch.float16,
+            "fp32": torch.float32,
+        }[args.pipeline_config.dit_precision],
         model_path=args.model_paths.get("vae", args.model_path),
         cache_dir=Path(envs.SGLANG_DIFFUSION_CACHE_ROOT) / "vae_pipeline",
         capacity=args.disagg_max_slots_per_instance,
