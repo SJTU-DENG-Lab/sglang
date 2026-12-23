@@ -341,7 +341,7 @@ class DllmBlockBuffer:
             front.status = BlockStatus.IN_CACHE
             self.blocks.pop(0)
             committed.append(front)
-            prev_end = self.blocks[-1].end
+            prev_end = self.blocks[-1].end if self.blocks else front.end
             self.blocks.append(
                 BufferBlock(
                     block_id=prev_end // self.block_size,

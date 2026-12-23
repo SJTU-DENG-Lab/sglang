@@ -448,9 +448,30 @@ def _prefix_last_locs(
     return last_locs
 
 
+def dllm_reusable_kv_len(req: Req, extend_len: int) -> int:
+    """How many leading tokens of [prefix_len, prefix_len + extend_len) already
+    have allocated slots in req's held KV row."""
+    if not req.kv.holds_kv:
+        return 0
+    if req.dllm_incomplete_ids:
+        return extend_len
+    is_buf = getattr(req, "is_dllm_block_buffer", None)
+    if is_buf is not None and is_buf() and getattr(req, "dllm_block_buffer", None) is not None:
+        return max(0, min(extend_len, req.kv.kv_allocated_len - req.prefix_len))
+    return 0
+
+
 def reuses_block_kv(req: Req) -> bool:
-    """Only an incomplete denoising block can reuse the in-place prefix row."""
-    return bool(req.dllm_incomplete_ids) and req.kv.holds_kv
+    """Whether a dLLM request can reuse its entire current step's KV in-place."""
+    if not req.kv.holds_kv:
+        return False
+    if req.dllm_incomplete_ids:
+        return True
+    is_buf = getattr(req, "is_dllm_block_buffer", None)
+    if is_buf is not None and is_buf() and getattr(req, "dllm_block_buffer", None) is not None:
+        step_width = req.next_dllm_step().width
+        return req.kv.kv_allocated_len >= req.prefix_len + step_width
+    return False
 
 
 def alloc_for_extend(
@@ -470,9 +491,12 @@ def alloc_for_extend(
     prefix_tensors = [t for t, _ in prefixes]
     prefix_in_place = [in_place for _, in_place in prefixes]
 
-    reuse_kv = None
+    reused_lens = None
     if batch.is_dllm():
-        reuse_kv = [reuses_block_kv(req) for req in batch.reqs]
+        reused_lens = [
+            dllm_reusable_kv_len(req, int(ext))
+            for req, ext in zip(batch.reqs, batch.extend_lens)
+        ]
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)
@@ -505,10 +529,10 @@ def alloc_for_extend(
 
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
-    if reuse_kv is not None and any(reuse_kv):
+    if reused_lens is not None and any(r > 0 for r in reused_lens):
         out_cache_loc = _alloc_extend_loc_with_kv_reuse(
             batch,
-            reuse_kv,
+            reused_lens,
             prefix_tensors,
             req_pool_indices_cpu,
             prefix_lens_cpu,
@@ -649,7 +673,13 @@ def alloc_for_extend(
         )
 
     for req, seq_len in zip(batch.reqs, batch.seq_lens_cpu.tolist()):
-        req.kv.set_row_len(seq_len)
+        is_buf = getattr(req, "is_dllm_block_buffer", None)
+        if is_buf is not None and is_buf() and req.kv.holds_kv:
+            # Preserve the scratch high-water mark so shrinking a PP chunk never
+            # forgets already-allocated scratch slots before finish/abort frees them.
+            req.kv.set_row_len(max(req.kv.kv_allocated_len, seq_len))
+        else:
+            req.kv.set_row_len(seq_len)
         batch.tree_cache.maybe_hand_to_session(req)
 
     return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu
@@ -657,7 +687,7 @@ def alloc_for_extend(
 
 def _alloc_extend_loc_with_kv_reuse(
     batch: ScheduleBatch,
-    reuse_kv: list[bool],
+    reused_lens: list[int],
     prefix_tensors: list[torch.Tensor],
     req_pool_indices_cpu: torch.Tensor,
     prefix_lens_cpu: torch.Tensor,
@@ -674,18 +704,22 @@ def _alloc_extend_loc_with_kv_reuse(
     req_to_token = batch.req_to_token_pool.req_to_token
 
     for i, req in enumerate(batch.reqs):
-        if not reuse_kv[i]:
+        reused = reused_lens[i]
+        if reused <= 0:
             continue
         prefix_len = int(prefix_lens_cpu[i])
         extend_len = int(extend_lens_cpu[i])
-        retained_len = len(req.dllm_incomplete_ids)
-        if extend_len != retained_len:
-            raise RuntimeError("dLLM FDFO retained KV must be reused as a full block.")
-        if prefix_len + extend_len > req.kv.kv_allocated_len:
+        if req.dllm_incomplete_ids:
+            retained_len = len(req.dllm_incomplete_ids)
+            if extend_len != retained_len:
+                raise RuntimeError(
+                    "dLLM FDFO retained KV must be reused as a full block."
+                )
+        if prefix_len + reused > req.kv.kv_allocated_len:
             raise RuntimeError("dLLM FDFO retained KV is missing.")
 
     alloc_extend_lens = [
-        0 if reuse_kv[i] else int(extend_lens_cpu[i]) for i in range(len(reuse_kv))
+        int(extend_lens_cpu[i]) - reused_lens[i] for i in range(len(reused_lens))
     ]
     alloc_extend_num_tokens = sum(alloc_extend_lens)
 
@@ -694,22 +728,38 @@ def _alloc_extend_loc_with_kv_reuse(
         if alloc_page_size == 1:
             fresh_slots = alloc_token_slots(batch.tree_cache, alloc_extend_num_tokens)
         else:
-            alloc_seq_lens_cpu = torch.tensor(
+            alloc_prefix_lens_cpu = torch.tensor(
                 [
-                    (
-                        int(prefix_lens_cpu[i])
-                        if reuse_kv[i]
-                        else int(batch.seq_lens_cpu[i])
-                    )
-                    for i in range(len(reuse_kv))
+                    int(prefix_lens_cpu[i])
+                    + (reused_lens[i] if alloc_extend_lens[i] > 0 else 0)
+                    for i in range(len(reused_lens))
                 ],
                 dtype=torch.int64,
             )
-            last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
+            alloc_seq_lens_cpu = torch.tensor(
+                [
+                    int(alloc_prefix_lens_cpu[i]) + alloc_extend_lens[i]
+                    for i in range(len(reused_lens))
+                ],
+                dtype=torch.int64,
+            )
+            # For partial reuse, last_loc is the last reused slot in req_to_token.
+            base_last_locs = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
+            last_loc = []
+            for i, base_loc in enumerate(base_last_locs):
+                reused = reused_lens[i]
+                if reused > 0 and alloc_extend_lens[i] > 0:
+                    req_idx = int(req_pool_indices_cpu[i])
+                    last_pos = int(prefix_lens_cpu[i]) + reused - 1
+                    last_loc.append(
+                        req_to_token[req_idx, last_pos : last_pos + 1].to(torch.int64)
+                    )
+                else:
+                    last_loc.append(base_loc)
             fresh_slots = alloc_paged_token_slots_extend(
                 tree_cache=batch.tree_cache,
-                prefix_lens=prefix_lens_cpu.to(device, non_blocking=True),
-                prefix_lens_cpu=prefix_lens_cpu,
+                prefix_lens=alloc_prefix_lens_cpu.to(device, non_blocking=True),
+                prefix_lens_cpu=alloc_prefix_lens_cpu,
                 seq_lens=alloc_seq_lens_cpu.to(device, non_blocking=True),
                 seq_lens_cpu=alloc_seq_lens_cpu,
                 last_loc=torch.cat(last_loc),
@@ -721,19 +771,27 @@ def _alloc_extend_loc_with_kv_reuse(
     reuse_dtype = fresh_slots.dtype if fresh_slots is not None else torch.int64
     parts: list[torch.Tensor] = []
     fresh_ptr = 0
-    for i in range(len(reuse_kv)):
+    for i in range(len(reused_lens)):
         prefix_len = int(prefix_lens_cpu[i])
-        extend_len = int(extend_lens_cpu[i])
-        if reuse_kv[i]:
+        reused = reused_lens[i]
+        fresh = alloc_extend_lens[i]
+        if reused > 0:
             req_idx = int(req_pool_indices_cpu[i])
-            parts.append(
-                req_to_token[req_idx, prefix_len : prefix_len + extend_len].to(
-                    reuse_dtype
+            reused_slice = req_to_token[
+                req_idx, prefix_len : prefix_len + reused
+            ].to(reuse_dtype)
+            if fresh > 0:
+                parts.append(
+                    torch.cat(
+                        [reused_slice, fresh_slots[fresh_ptr : fresh_ptr + fresh]]
+                    )
                 )
-            )
+                fresh_ptr += fresh
+            else:
+                parts.append(reused_slice)
         else:
-            parts.append(fresh_slots[fresh_ptr : fresh_ptr + extend_len])
-            fresh_ptr += extend_len
+            parts.append(fresh_slots[fresh_ptr : fresh_ptr + fresh])
+            fresh_ptr += fresh
 
     return torch.cat(parts)
 

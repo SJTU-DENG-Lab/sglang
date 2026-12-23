@@ -12,7 +12,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
     PrefillOutcome,
 )
-from sglang.srt.mem_cache.allocation import reuses_block_kv
+from sglang.srt.mem_cache.allocation import dllm_reusable_kv_len, reuses_block_kv
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -50,6 +50,13 @@ class DllmAdmission:
             min(remaining, CLIP_MAX_NEW_TOKENS)
         )
 
+    def _incoming_decode_width(self) -> int:
+        if self._config.block_buffer_enabled:
+            if getattr(self._config, "is_pp_scheduler", False):
+                return self._width
+            return self._config.block_buffer_size * self._width
+        return self._width
+
     def _incoming_block(self, req: Req) -> BlockConstraint:
         # A host hit can move the prefix under the adder's temporary pin.
         # Synthetic masks cover output positions already priced in the span.
@@ -68,7 +75,9 @@ class DllmAdmission:
                 # Avoid mixing a cache-hit decode request into a multi-block
                 # pure-prefill batch; defer it to the next pass when batch is non-empty.
                 if not self.adder.can_run_list:
-                    fallback_width = self._width
+                    fallback_width = self._incoming_decode_width()
+        elif self._config.block_buffer_enabled and not req.is_dllm_prefill():
+            width = self._incoming_decode_width()
         return BlockConstraint(
             width=width,
             end=end,
@@ -114,10 +123,30 @@ class DllmAdmission:
             and step.is_prefill
             and step.width > self._width
         )
+        reused_len = dllm_reusable_kv_len(req, step.width) if not context else 0
+        fresh_need = max(0, step.width - reused_len)
         minimum = 1 if context else (self._width if multi_block_prefill else step.width)
         if self.adder.rem_block_tokens < minimum:
             return AddReqResult.NO_TOKEN
-        limit = step.width if reuses_kv else self._fresh_limit(req, step)
+        if reuses_kv or (not context and not step.is_prefill and fresh_need == 0):
+            limit = step.width
+            reuses_kv = True
+        elif (
+            not context
+            and not step.is_prefill
+            and reused_len > 0
+            and fresh_need > 0
+        ):
+            limit = (
+                step.width
+                if self.adder.rem_block_tokens >= step.width
+                and memory.can_fit_block(
+                    req, width=fresh_need, check_current=self._separate
+                )
+                else 0
+            )
+        else:
+            limit = self._fresh_limit(req, step)
         if limit <= 0:
             if req.kv.holds_kv:
                 self.blocked_on_kv = True
@@ -127,7 +156,9 @@ class DllmAdmission:
         length = len(req.full_untruncated_fill_ids) - req.prefix_len
         if req.dllm_incomplete_ids:
             length = len(req.dllm_incomplete_ids)
-        elif context or multi_block_prefill:
+        elif context or multi_block_prefill or (
+            self._config.block_buffer_enabled and not step.is_prefill
+        ):
             length = min(length, step.width)
         extend = min(length, limit)
         # Reserve only positions beyond this block. An unfinished context
@@ -137,8 +168,17 @@ class DllmAdmission:
             if extend == length
             else 0
         )
+        kv_extend_len = (
+            max(0, extend - reused_len)
+            if (not reuses_kv and reused_len > 0)
+            else None
+        )
         self.adder.commit_staged_block(
-            req, extend_len=extend, max_new_tokens=decode_tokens, reuses_kv=reuses_kv
+            req,
+            extend_len=extend,
+            max_new_tokens=decode_tokens,
+            reuses_kv=reuses_kv,
+            kv_extend_len=kv_extend_len,
         )
         if not self._can_try_incoming(req, step):
             return AddReqResult.NO_TOKEN

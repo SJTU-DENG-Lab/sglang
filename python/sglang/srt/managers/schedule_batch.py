@@ -580,8 +580,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Diffusion LLM
     dllm_config: Optional[DllmConfig] = None
-    # Optional per-request DUMMY block indices for the dLLM Block Buffer path.
+    # Optional per-request DUMMY / ACTIVE block indices for the dLLM Block Buffer path.
     dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
+    dllm_active_blocks: Optional[List[tuple[int, ...]]] = None
     # True when every request in this DLLM_EXTEND batch only encodes committed prompt/output tokens.
     dllm_is_pure_prefill: bool = False
 
@@ -918,15 +919,24 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if self.is_dllm() and getattr(
             self.dllm_config, "block_buffer_enabled", False
         ):
-            self.dllm_dummy_blocks = [
-                tuple(getattr(req.dllm_block_buffer, "dummy_block_indices", ()))
-                if (
-                    not self.dllm_is_pure_prefill
-                    and getattr(req, "dllm_block_buffer", None) is not None
-                )
-                else ()
-                for req in reqs
-            ]
+            blk = self.dllm_config.block_size
+            dummy_per_req: List[tuple[int, ...]] = []
+            active_per_req: List[tuple[int, ...]] = []
+            for req, ext_len in zip(reqs, extend_lens):
+                buf = getattr(req, "dllm_block_buffer", None)
+                if self.dllm_is_pure_prefill or buf is None:
+                    dummy_per_req.append(())
+                    active_per_req.append(())
+                else:
+                    num_slots = ext_len // blk
+                    dummy_per_req.append(
+                        tuple(i for i in buf.dummy_block_indices if i < num_slots)
+                    )
+                    active_per_req.append(
+                        tuple(i for i in buf.active_block_indices if i < num_slots)
+                    )
+            self.dllm_dummy_blocks = dummy_per_req
+            self.dllm_active_blocks = active_per_req
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets

@@ -60,6 +60,13 @@ class SchedulerDllmMixin:
 
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
         req.dllm_block = None
+        if req.is_dllm_block_buffer() and req.kv.holds_kv:
+            committed = (
+                req.dllm_block_buffer.prefix_len
+                if req.dllm_block_buffer is not None
+                else req.prefix_len
+            )
+            self._free_dllm_buffer_scratch_kv(req, committed_end=committed)
         self.request_retirer.abort(req)
         logger.debug(f"Abort dLLM queued request. {req.rid=}")
 
@@ -128,6 +135,10 @@ class SchedulerDllmMixin:
                 can_run_cuda_graph=result.can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+            return
+
+        if getattr(self.dllm_config, "block_buffer_enabled", False):
+            self._process_batch_result_dllm_block_buffer(batch, result)
             return
 
         if (
@@ -285,8 +296,194 @@ class SchedulerDllmMixin:
         req.extend_end = context_len
         self.stash_chunked_request(req)
 
+    def _free_dllm_buffer_scratch_kv(
+        self: Scheduler, req: Req, *, committed_end: int
+    ) -> None:
+        """Free uncommitted Block Buffer scratch KV slots beyond committed_end."""
+        if not req.kv.holds_kv or req.kv.req_pool_idx is None:
+            return
+        allocated_len = req.kv.kv_allocated_len
+        page_size = self.token_to_kv_pool_allocator.page_size
+        free_start = -(-committed_end // page_size) * page_size
+        if free_start < allocated_len:
+            slots = self.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, free_start:allocated_len
+            ]
+            self.token_to_kv_pool_allocator.free_segment(slots, start_pos=free_start)
+        req.kv.set_row_len(committed_end)
+        req.extend_end = committed_end
+
+    @staticmethod
+    def _shift_dllm_buffer_algo_state(state: Optional[dict], num_committed: int):
+        if state is None or num_committed <= 0:
+            return state
+        import torch
+
+        fin = state["finished"]
+        steps = state["post_edit_steps"]
+        total = fin.numel()
+        if num_committed >= total:
+            return None
+        pad = num_committed
+        return {
+            "finished": torch.cat(
+                [fin[num_committed:], torch.zeros(pad, dtype=fin.dtype, device=fin.device)]
+            ),
+            "post_edit_steps": torch.cat(
+                [
+                    steps[num_committed:],
+                    torch.zeros(pad, dtype=steps.dtype, device=steps.device),
+                ]
+            ),
+        }
+
+    def _process_batch_result_dllm_block_buffer(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ) -> None:
+        block_size = self.dllm_config.block_size
+        mask_id = self.dllm_config.mask_id
+        algo_cfg = self.dllm_config.algorithm_config
+        max_active = int(
+            algo_cfg.get("max_active_blocks", self.dllm_config.block_buffer_size)
+        )
+        algo_states = result.dllm_algo_state or [None] * batch.batch_size()
+
+        self.token_to_kv_pool_allocator.free_group_begin()
+        release_ops: List[Callable[[], None]] = []
+        stream_reqs: List[Req] = []
+
+        for idx, req in enumerate(batch.reqs):
+            buf = req.dllm_block_buffer
+            assert buf is not None, f"Block buffer missing for request {req.rid}"
+            sched_slots = req.dllm_buffer_scheduled_slots or buf.buffer_size
+            to_cache_before = req.dllm_buffer_written_to_cache or set()
+            req.dllm_buffer_written_to_cache = None
+
+            updated_flat = result.next_token_ids[idx]
+            state = algo_states[idx]
+            finished_cpu = state["finished_cpu"] if state is not None else [False] * sched_slots
+
+            # Update ACTIVE slots in-place inside full_untruncated_fill_ids.
+            for slot_idx in range(sched_slots):
+                block = buf.blocks[slot_idx]
+                if not block.is_active:
+                    continue
+                slot_tokens = updated_flat[
+                    slot_idx * block_size : (slot_idx + 1) * block_size
+                ]
+                req.full_untruncated_fill_ids[block.start : block.end] = array(
+                    "q", slot_tokens
+                )
+                done = bool(finished_cpu[slot_idx])
+                editable = slot_tokens[block.editable_start :]
+                remaining_masks = sum(1 for tok in editable if tok == mask_id)
+                progress = 1.0 if done else (1.0 - remaining_masks / block_size)
+                buf.update_block(
+                    block.block_id,
+                    progress=progress,
+                    commit_ready=done,
+                )
+
+            # Phase 1: mark newly completed front ACTIVE blocks as TO_CACHE.
+            buf.prepare_to_cache()
+
+            # Phase 2: retire leading TO_CACHE blocks whose final KV was written
+            # during THIS forward pass.
+            committed_blocks = buf.commit_written_to_cache(to_cache_before)
+            if committed_blocks:
+                emitted_any = False
+                for blk in committed_blocks:
+                    block_tokens = list(
+                        req.full_untruncated_fill_ids[blk.start : blk.end]
+                    )
+                    if blk.end > req.seqlen:
+                        cut = max(0, req.seqlen - blk.start)
+                        new_tokens = block_tokens[cut:]
+                        if new_tokens:
+                            self.metrics_reporter.num_generated_tokens += len(
+                                new_tokens
+                            )
+                            req.output_ids.extend(new_tokens)
+                            self.batch_result_processor._maybe_update_reasoning_tokens(
+                                req, new_tokens
+                            )
+                            req.update_finish_state(new_accepted_len=len(new_tokens))
+                            emitted_any = True
+                    if req.finished():
+                        break
+                if emitted_any:
+                    stream_reqs.append(req)
+                req.dllm_algo_state = self._shift_dllm_buffer_algo_state(
+                    state, len(committed_blocks)
+                )
+                req.dllm_buffer_pending_checkpoint_end = buf.prefix_len
+                req._sync_buffer_fill_ids()
+            else:
+                req.dllm_algo_state = state
+
+            # Check context length / completion before activating new slots.
+            if (
+                not req.finished()
+                and buf.prefix_len + block_size > self.model_config.context_len
+            ):
+                req.finish_outside_step(
+                    FINISH_LENGTH(
+                        length=len(req.output_ids),
+                        ignored_stop_position=req.ignored_stop_token_len,
+                    )
+                )
+
+            if req.finished():
+                self._free_dllm_buffer_scratch_kv(req, committed_end=buf.prefix_len)
+                req.dllm_buffer_pending_checkpoint_end = None
+                req.dllm_algo_state = None
+                release_ops.append(
+                    partial(
+                        self.request_retirer.release,
+                        req,
+                        checkpoint=buf.prefix_len > 0,
+                    )
+                )
+                req.time_stats.set_completion_time()
+                if req not in stream_reqs:
+                    stream_reqs.append(req)
+            else:
+                if buf.num_active == 0:
+                    buf.activate_next()
+                elif buf.num_active < max_active and buf.should_activate_next():
+                    buf.activate_next()
+
+        if stream_reqs:
+            stream_then_release(
+                stream=lambda: self.output_streamer.stream_output(
+                    stream_reqs, batch.return_logprob
+                ),
+                reqs=stream_reqs,
+                release_ops=release_ops,
+            )
+        self.token_to_kv_pool_allocator.free_group_end()
+
+        self.metrics_reporter.report_prefill_stats(
+            batch=batch,
+            prefill_stats=batch.prefill_stats,
+            can_run_cuda_graph=result.can_run_cuda_graph,
+            dp_cooperation_info=batch.dp_cooperation_info,
+        )
+
     def finish_dllm_forward(self: Scheduler, req: Req) -> None:
         """Commit or discard KV after one scheduler-visible dLLM forward."""
+        is_buf = getattr(req, "is_dllm_block_buffer", None)
+        if is_buf is not None and is_buf() and req.dllm_block_buffer is not None:
+            req.dllm_block = None
+            if req.dllm_buffer_pending_checkpoint_end is not None:
+                ckpt_end = req.dllm_buffer_pending_checkpoint_end
+                req.dllm_buffer_pending_checkpoint_end = None
+                req.extend_end = ckpt_end
+                self.stash_chunked_request(req)
+            return
+
         fdfo_mode = self.dllm_config.first_done_first_out_mode
         if fdfo_mode and req.dllm_incomplete_ids:
             return
@@ -475,6 +672,21 @@ class SchedulerDllmMixin:
             dllm_config=self.dllm_config,
         )
         new_batch.prepare_for_extend()
+        if (
+            self.dllm_config is not None
+            and self.dllm_config.block_buffer_enabled
+            and not new_batch.dllm_is_pure_prefill
+        ):
+            blk = self.dllm_config.block_size
+            for req, ext_len in zip(new_batch.reqs, new_batch.extend_lens):
+                if req.dllm_block_buffer is not None:
+                    # Store block_ids (not slot indices!) of TO_CACHE blocks before forward.
+                    req.dllm_buffer_written_to_cache = {
+                        req.dllm_block_buffer.blocks[i].block_id
+                        for i in req.dllm_block_buffer.to_cache_block_indices
+                        if i < ext_len // blk
+                    }
+                    req.dllm_buffer_scheduled_slots = ext_len // blk
         self.sampling_params_pool.write(new_batch.reqs)
         new_batch.forward_mode = forward_mode
         new_batch.decoding_reqs = None

@@ -662,20 +662,31 @@ class PrefillAdder:
         return True
 
     def commit_staged_block(
-        self, req: Req, *, extend_len: int, max_new_tokens: int, reuses_kv: bool
+        self,
+        req: Req,
+        *,
+        extend_len: int,
+        max_new_tokens: int,
+        reuses_kv: bool,
+        kv_extend_len: Optional[int] = None,
     ) -> None:
         """Charge a continuation once, retaining its lock and prior hit count."""
         req.extend_end = req.prefix_len + extend_len
         self._admit(req)
+        kv_write_len = (
+            0
+            if reuses_kv
+            else (extend_len if kv_extend_len is None else kv_extend_len)
+        )
         cost = None
-        if not reuses_kv or self.memory_budget.prices_by_demand:
+        if kv_write_len > 0 or self.memory_budget.prices_by_demand:
             cost = self.memory_budget.price(
                 PrefillWrite(
-                    extend_input_len=0 if reuses_kv else extend_len,
+                    extend_input_len=kv_write_len,
                     max_new_tokens=max_new_tokens,
                     storage_tokens=(
-                        self._storage_tokens(extend_len, prefix_tokens=0)
-                        if not reuses_kv and is_cp_sharded_padded()
+                        self._storage_tokens(kv_write_len, prefix_tokens=0)
+                        if kv_write_len > 0 and is_cp_sharded_padded()
                         else None
                     ),
                     extra_tokens=self.per_req_token_overhead - self.logical_page_size,

@@ -139,9 +139,20 @@ class TestBlockBufferTransitions(unittest.TestCase):
         # Real query block sees prefix and itself but not dummy keys.
         self.assertEqual(mask[0], [True, True, True, True, False, False])
         # Dummy query rows only attend to themselves.
-        # Dummy query rows only attend to themselves.
         self.assertEqual(mask[2], [False] * 4 + [True, False])
         self.assertEqual(mask[3], [False] * 4 + [False, True])
+
+    def test_single_slot_buffer_commit_and_slide(self):
+        buf = DllmBlockBuffer.from_prompt(block_size=4, buffer_size=1, prompt_len=4)
+        blk = buf.activate_next()
+        self.assertEqual(blk.start, 4)
+        buf.update_block(blk.block_id, progress=1.0, commit_ready=True)
+        self.assertEqual(buf.prepare_to_cache(), [blk.block_id])
+        committed = buf.commit_written_to_cache({blk.block_id})
+        self.assertEqual([b.block_id for b in committed], [blk.block_id])
+        self.assertEqual(buf.prefix_len, 8)
+        self.assertEqual(buf.blocks[0].start, 8)
+        self.assertEqual(buf.blocks[0].status, BlockStatus.DUMMY)
 
 
 if __name__ == "__main__":

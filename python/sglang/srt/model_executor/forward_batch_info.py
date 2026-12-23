@@ -729,6 +729,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dllm_block_causal: bool = False
     dllm_block_causal_mask: Optional[torch.Tensor] = None
     dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
+    dllm_active_blocks: Optional[List[tuple[int, ...]]] = None
     dllm_is_pure_prefill: bool = False
 
     # For extend
@@ -1230,6 +1231,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if batch.dllm_dummy_blocks is not None
                 else None
             ),
+            dllm_active_blocks=(
+                list(batch.dllm_active_blocks)
+                if batch.dllm_active_blocks is not None
+                else None
+            ),
             dllm_is_pure_prefill=bool(getattr(batch, "dllm_is_pure_prefill", False)),
             input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
@@ -1326,7 +1332,37 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     )
                     for pos in range(prefix_len, prefix_len + query_len)
                 ]
-                if any(req.dllm_has_literal_mask for req in batch.reqs):
+                if (
+                    getattr(batch.dllm_config, "block_buffer_enabled", False)
+                    and not batch.dllm_is_pure_prefill
+                ):
+                    prompt_mask: list[bool] = []
+                    for req, prefix_len, query_len in zip(
+                        batch.reqs, batch.prefix_lens, batch.extend_lens
+                    ):
+                        buf = getattr(req, "dllm_block_buffer", None)
+                        num_slots = query_len // block_size
+                        if buf is not None:
+                            for slot_idx in range(num_slots):
+                                blk = buf.blocks[slot_idx]
+                                if blk.is_active:
+                                    prompt_mask.extend(
+                                        i < blk.editable_start for i in range(block_size)
+                                    )
+                                else:
+                                    prompt_mask.extend([True] * block_size)
+                        else:
+                            committed_len = len(req.origin_input_ids) + len(
+                                req.output_ids
+                            )
+                            prompt_mask.extend(
+                                pos < committed_len
+                                for pos in range(prefix_len, prefix_len + query_len)
+                            )
+                    ret.dllm_prompt_mask = torch.tensor(
+                        prompt_mask, dtype=torch.bool, device=device
+                    ).view(-1, block_size)
+                elif any(req.dllm_has_literal_mask for req in batch.reqs):
                     prompt_mask = [
                         pos < len(req.origin_input_ids) + len(req.output_ids)
                         for req, prefix_len, query_len in zip(

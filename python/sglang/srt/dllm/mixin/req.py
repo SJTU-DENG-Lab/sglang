@@ -34,6 +34,9 @@ class ReqDllmMixin:
         self.dllm_algo_state = None
         self.dllm_block_buffer = None
         self.dllm_buffer_states = None
+        self.dllm_buffer_written_to_cache: Optional[set[int]] = None
+        self.dllm_buffer_pending_checkpoint_end: Optional[int] = None
+        self.dllm_buffer_scheduled_slots: Optional[int] = None
         self.dllm_phase: Optional[DllmReqPhase] = None
         if self.dllm_config is None:
             return
@@ -58,13 +61,47 @@ class ReqDllmMixin:
         from sglang.srt.dllm.block_buffer import DllmBlockBuffer
 
         if prompt_len is None:
-            prompt_len = len(self.origin_input_ids)
+            prompt_len = self.seqlen
+        algo_cfg = self.dllm_config.algorithm_config
+        add_block_threshold = float(algo_cfg.get("add_block_threshold", 0.5))
+        token_stability_threshold = float(
+            algo_cfg.get("token_stability_threshold", 0.5)
+        )
         self.dllm_block_buffer = DllmBlockBuffer.from_prompt(
             self.dllm_config.block_size,
             self.dllm_config.block_buffer_size,
             prompt_len,
+            add_block_threshold=add_block_threshold,
+            token_stability_threshold=token_stability_threshold,
         )
+        if self.dllm_block_buffer.num_active == 0:
+            self.dllm_block_buffer.activate_next()
+        self._sync_buffer_fill_ids()
         return self.dllm_block_buffer
+
+    def _sync_buffer_fill_ids(self: Req) -> None:
+        buf = self.dllm_block_buffer
+        if buf is None:
+            return
+        target_len = buf.buffer_end
+        mask_id = self.dllm_config.mask_id
+        if not hasattr(self, "full_untruncated_fill_ids") or len(
+            self.full_untruncated_fill_ids
+        ) < self.seqlen:
+            self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
+        if len(self.full_untruncated_fill_ids) < target_len:
+            self.full_untruncated_fill_ids.extend(
+                [mask_id] * (target_len - len(self.full_untruncated_fill_ids))
+            )
+        elif len(self.full_untruncated_fill_ids) > target_len:
+            del self.full_untruncated_fill_ids[target_len:]
+
+    def dllm_buffer_runnable_slots(self: Req) -> int:
+        buf = self.dllm_block_buffer
+        if buf is None:
+            return 1
+        runnable = len(buf.to_cache_block_indices) + len(buf.active_block_indices)
+        return max(1, min(runnable, buf.buffer_size))
 
     def is_dllm_prefill(self: Req) -> bool:
         return self.dllm_phase in [
@@ -81,6 +118,39 @@ class ReqDllmMixin:
         )
 
     def next_dllm_step(self: Req) -> DllmStep:
+        if self.is_dllm_block_buffer():
+            if self.dllm_block_buffer is not None:
+                slots = (
+                    self.dllm_buffer_scheduled_slots
+                    if self.dllm_buffer_scheduled_slots is not None
+                    else self.dllm_block_buffer.buffer_size
+                )
+                return DllmStep(
+                    start=self.prefix_len,
+                    end=self.prefix_len + slots * self.dllm_config.block_size,
+                    is_prefill=False,
+                    mode=ForwardMode.DLLM_EXTEND,
+                )
+            step = DllmStep.at_prefix(
+                self.dllm_config,
+                start=self.prefix_len,
+                committed_end=self.seqlen,
+                context_end=self.dllm_block_offset,
+            )
+            if not step.is_prefill:
+                self.init_dllm_block_buffer(prompt_len=self.seqlen)
+                slots = (
+                    self.dllm_buffer_scheduled_slots
+                    if self.dllm_buffer_scheduled_slots is not None
+                    else self.dllm_block_buffer.buffer_size
+                )
+                return DllmStep(
+                    start=self.prefix_len,
+                    end=self.prefix_len + slots * self.dllm_config.block_size,
+                    is_prefill=False,
+                    mode=ForwardMode.DLLM_EXTEND,
+                )
+            return step
         if self.dllm_incomplete_ids:
             return DllmStep(
                 start=self.prefix_len,
@@ -100,6 +170,19 @@ class ReqDllmMixin:
             # A host load may have extended the prefix since matching.
             self._update_block_offset_for_dllm()
             self.dllm_initialized = True
+        if self.is_dllm_block_buffer():
+            if self.dllm_block_buffer is not None:
+                self.dllm_phase = DllmReqPhase.STAGING_DECODE
+                return
+            full_prefill_end = (
+                self.seqlen // self.dllm_config.block_size
+            ) * self.dllm_config.block_size
+            if self.prefix_len < full_prefill_end:
+                self.dllm_phase = DllmReqPhase.STAGING_PREFILL
+            else:
+                self.init_dllm_block_buffer(prompt_len=self.seqlen)
+                self.dllm_phase = DllmReqPhase.STAGING_DECODE
+            return
         if self.dllm_incomplete_ids:
             self.dllm_phase = DllmReqPhase.STAGING_DECODE
             return
@@ -129,6 +212,34 @@ class ReqDllmMixin:
         return token_ids
 
     def _init_fill_ids_for_dllm(self: Req):
+        if self.is_dllm_block_buffer():
+            if self.dllm_has_literal_mask is None:
+                mask_id = self.dllm_config.mask_id
+                self.dllm_has_literal_mask = (
+                    mask_id in self.origin_input_ids or mask_id in self.output_ids
+                )
+            if self.dllm_block_buffer is not None:
+                self.dllm_block_offset = self.dllm_block_buffer.prefix_len
+                self._sync_buffer_fill_ids()
+                return
+            full_prefill_end = (
+                self.seqlen // self.dllm_config.block_size
+            ) * self.dllm_config.block_size
+            if self.dllm_initialized and self.prefix_len >= full_prefill_end:
+                self.init_dllm_block_buffer(prompt_len=self.seqlen)
+                self.dllm_block_offset = self.dllm_block_buffer.prefix_len
+                return
+            self.dllm_block_offset = 0 if not self.dllm_initialized else self.prefix_len
+            pad_tokens = (
+                self.dllm_config.block_buffer_size * self.dllm_config.block_size
+            )
+            self.full_untruncated_fill_ids = (
+                self.origin_input_ids
+                + self.output_ids
+                + array("q", [self.dllm_config.mask_id] * pad_tokens)
+            )
+            return
+
         if self.dllm_incomplete_ids:
             prefix_len = self.prefix_len
             assert len(self.dllm_incomplete_ids) == self.dllm_config.block_size
