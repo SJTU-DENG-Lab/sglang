@@ -349,7 +349,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
         # tokens never corrupt the rolled transient SSM state.
         total_blocks = seq_len // block_size
         roll_mbd = (
-            os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "1") == "1"
+            os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "0") == "1"
             and cu_blocks is not None
             and total_blocks > cache_indices.numel()
         )
@@ -499,7 +499,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                     cu_list = [0]
                     b2r: list[int] = []
                     prev_list: list[int] = []
-                    roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "1") == "1"
+                    roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "0") == "1"
                     for local_req_i, cnt in enumerate(preview_blk_counts):
                         base = cu_list[-1]
                         for lb in range(cnt):
@@ -570,7 +570,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             cu_list = [0]
             b2r = []
             prev_list = []
-            roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "1") == "1"
+            roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "0") == "1"
             for req_i, cnt in enumerate(blk_counts):
                 base = cu_list[-1]
                 for lb in range(cnt):
