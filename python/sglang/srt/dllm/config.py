@@ -82,6 +82,18 @@ class DllmConfig:
                 "mask_id": -1,
                 "algorithm": "Gemma4Renoise",
             },
+            "CloverMoeModelLM": {
+                "block_size": (
+                    model_config.hf_config.block_size
+                    if getattr(model_config.hf_config, "block_size", None) is not None
+                    else 32
+                ),
+                "mask_id": (
+                    model_config.hf_config.mask_token_id
+                    if getattr(model_config.hf_config, "mask_token_id", None) is not None
+                    else 151669
+                ),
+            },
         }
 
         architectures = getattr(model_config.hf_config, "architectures", None) or []

@@ -250,11 +250,118 @@ class TestDllmBlockCausalTriton(unittest.TestCase):
                 head_dim=256,
                 page_size=1,
             ),
+            # Long-prefix Split-KV GQA-grouped (LLaDA-TP4, page_size=32, DUMMY)
+            dict(
+                prefix_lens=[2048, 1024],
+                extend_lens=[128, 128],
+                valid_extend_lens=[96, 32],
+                block_size=32,
+                num_q_heads=4,
+                num_kv_heads=1,
+                head_dim=128,
+                page_size=32,
+            ),
+            # Long-prefix Split-KV Clover (D=256, GQA=4, page_size=1)
+            dict(
+                prefix_lens=[2048],
+                extend_lens=[128],
+                valid_extend_lens=[64],
+                block_size=32,
+                num_q_heads=4,
+                num_kv_heads=1,
+                head_dim=256,
+                page_size=1,
+            ),
+            # Pure Multi-Block Prefill fast path (D=128 & D=256, with & without DUMMY tail)
+            dict(
+                prefix_lens=[0, 0],
+                extend_lens=[512, 320],
+                valid_extend_lens=[480, 320],
+                block_size=32,
+                num_q_heads=16,
+                num_kv_heads=4,
+                head_dim=128,
+                page_size=1,
+            ),
+            dict(
+                prefix_lens=[0],
+                extend_lens=[1280],
+                valid_extend_lens=None,
+                block_size=32,
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim=256,
+                page_size=1,
+            ),
+            # Unaligned prefix length (tests interior + tail prefix boundary in Split-KV & GQA)
+            dict(
+                prefix_lens=[2113, 1597],
+                extend_lens=[128, 128],
+                valid_extend_lens=[96, 64],
+                block_size=32,
+                num_q_heads=16,
+                num_kv_heads=4,
+                head_dim=128,
+                page_size=1,
+            ),
         ]
         for cfg in configs:
-            for grouped in (False, True):
+            for grouped in (False, True, None):
                 with self.subTest(grouped=grouped, **cfg):
                     self._run_case(use_gqa_grouped=grouped, **cfg)
+
+    def test_splitkv_cuda_graph_capture_and_replay(self):
+        """Verify Split-KV with pre-allocated scratch captures cleanly in CUDA Graph."""
+        from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
+
+        torch.manual_seed(123)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        bs, P, ext, B = 2, 2048, 128, 32
+        hq, hkv, d, page_size = 4, 1, 128, 32
+        tot_q = bs * ext
+        num_pages = (bs * P) // page_size + 8
+
+        q = torch.randn((tot_q, hq, d), device=device, dtype=dtype)
+        k = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        v = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        o = torch.zeros_like(q)
+        k_buf = torch.randn((num_pages * page_size, hkv, d), device=device, dtype=dtype)
+        v_buf = torch.randn((num_pages * page_size, hkv, d), device=device, dtype=dtype)
+        qo_indptr = torch.tensor([0, ext, 2 * ext], dtype=torch.int32, device=device)
+        kv_indptr = torch.tensor([0, P, 2 * P], dtype=torch.int32, device=device)
+        kv_indices = torch.arange(0, bs * P, dtype=torch.int64, device=device)
+        valid_t = torch.tensor([96, 64], dtype=torch.int32, device=device)
+        split_o = torch.empty((tot_q, hq, 32, d), dtype=torch.float32, device=device)
+        split_lse = torch.empty((tot_q, hq, 32), dtype=torch.float32, device=device)
+
+        def call():
+            extend_attention_fwd(
+                q, k, v, o, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices,
+                None, False, None, ext, 1.0, 1.0,
+                page_size=page_size, is_block_causal=True, dllm_block_size=B,
+                valid_extend_lens=valid_t, max_prefix_len=P,
+                dllm_split_o_buf=split_o, dllm_split_lse_buf=split_lse,
+            )
+
+        # Warmup before capture
+        call()
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            call()
+        # Mutate inputs in-place and replay graph
+        q.normal_()
+        o.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+
+        ref = _torch_ref_block_causal_extend(
+            q, k, v, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices,
+            B, valid_extend_lens=[96, 64], page_size=page_size,
+        )
+        self.assertFalse(torch.isnan(o).any().item())
+        self.assertLess((o.float() - ref.float()).abs().max().item(), 2e-2)
 
     def test_zero_write_kv_store_skip_neg(self):
         from sglang.kernels.ops.kvcache.dllm_kv_store import store_kv_cache_skip_neg

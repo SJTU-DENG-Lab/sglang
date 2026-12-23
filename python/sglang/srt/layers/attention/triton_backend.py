@@ -190,6 +190,7 @@ class ForwardMetadata:
     dllm_valid_extend_lens: Optional[torch.Tensor] = None
     dllm_skip_all_kv_write: bool = False
     dllm_has_negative_write_loc: bool = False
+    dllm_max_prefix_len: int = 0
 
     @property
     def swa_out_cache_loc(self) -> Optional[torch.Tensor]:
@@ -1386,6 +1387,11 @@ class TritonAttnBackend(AttentionBackend):
         dllm_has_negative_write_loc = bool(
             getattr(forward_batch, "dllm_has_negative_write_loc", False)
         )
+        dllm_max_prefix_len = 0
+        if dllm_block_causal and forward_batch.extend_prefix_lens_cpu is not None:
+            pre_cpu = forward_batch.extend_prefix_lens_cpu
+            if len(pre_cpu) > 0:
+                dllm_max_prefix_len = int(max(pre_cpu))
 
         self.forward_metadata = ForwardMetadata(
             attn_logits,
@@ -1410,6 +1416,7 @@ class TritonAttnBackend(AttentionBackend):
             dllm_valid_extend_lens=dllm_valid_extend_lens,
             dllm_skip_all_kv_write=dllm_skip_all_kv_write,
             dllm_has_negative_write_loc=dllm_has_negative_write_loc,
+            dllm_max_prefix_len=dllm_max_prefix_len,
         )
 
     def init_cuda_graph_state(
@@ -2362,6 +2369,33 @@ class TritonAttnBackend(AttentionBackend):
         )
         return (o, lse) if return_lse else o
 
+    def _get_dllm_split_scratch(
+        self, total_q: int, head_num: int, v_head_dim: int, max_splits: int = 32
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        o_buf = getattr(self, "_dllm_split_o_buf", None)
+        lse_buf = getattr(self, "_dllm_split_lse_buf", None)
+        if (
+            o_buf is None
+            or o_buf.shape[0] < total_q
+            or o_buf.shape[1] != head_num
+            or o_buf.shape[2] < max_splits
+            or o_buf.shape[3] != v_head_dim
+        ):
+            cap_q = max(total_q, 1024)
+            o_buf = torch.empty(
+                (cap_q, head_num, max_splits, v_head_dim),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            lse_buf = torch.empty(
+                (cap_q, head_num, max_splits),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self._dllm_split_o_buf = o_buf
+            self._dllm_split_lse_buf = lse_buf
+        return o_buf, lse_buf
+
     def _forward_extend_kernel(self, layer, *args, **kwargs):
         if self.dllm_attention is not None:
             return self.dllm_attention.forward_extend(layer, *args, **kwargs)
@@ -2370,10 +2404,19 @@ class TritonAttnBackend(AttentionBackend):
         if self.forward_metadata.dllm_block_causal:
             kwargs["is_block_causal"] = True
             kwargs["dllm_block_size"] = self.forward_metadata.dllm_block_size
+            kwargs["max_prefix_len"] = self.forward_metadata.dllm_max_prefix_len
             if self.forward_metadata.dllm_valid_extend_lens is not None:
                 kwargs["valid_extend_lens"] = (
                     self.forward_metadata.dllm_valid_extend_lens
                 )
+            if self.forward_metadata.dllm_max_prefix_len >= 256:
+                q_ext = args[0]
+                v_ext = args[2]
+                o_buf, lse_buf = self._get_dllm_split_scratch(
+                    q_ext.shape[0], q_ext.shape[1], v_ext.shape[-1]
+                )
+                kwargs["dllm_split_o_buf"] = o_buf
+                kwargs["dllm_split_lse_buf"] = lse_buf
         return self.extend_attention_fwd(*args, **kwargs)
 
     def _dense_one_shot_kv_indptr_for(self, forward_batch: ForwardBatch):
