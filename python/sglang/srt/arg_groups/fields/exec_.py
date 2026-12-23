@@ -1407,6 +1407,10 @@ class ExecDllm(msgspec.Struct):
         Optional[int],
         "Number of physical block-buffer slots per request for the dLLM Block Buffer path (disabled when unset or 0).",
     ] = None
+    dllm_block_causal_attn: A[
+        bool,
+        "Use the explicit block-causal attention mask path for dLLM prefill (experimental; requires a FlashInfer CUDA backend).",
+    ] = False
 
 
 class ExecDeterministic(msgspec.Struct):

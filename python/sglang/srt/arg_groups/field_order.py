@@ -417,6 +417,7 @@ POSITIONAL_FIELD_ORDER = (
     "dllm_algorithm_config",
     "dllm_fdfo",
     "dllm_block_buffer_size",
+    "dllm_block_causal_attn",
     "disaggregation_mode",
     "disaggregation_transfer_backend",
     "disaggregation_bootstrap_port",

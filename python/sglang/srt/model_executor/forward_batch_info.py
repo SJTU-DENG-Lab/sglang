@@ -1375,7 +1375,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
                 if (
                     batch.dllm_config is not None
-                    and batch.dllm_config.block_buffer_enabled
+                    and getattr(
+                        batch.dllm_config, "block_causal_attn_enabled", False
+                    )
                     and ret.forward_mode.is_dllm_extend()
                 ):
                     from sglang.srt.dllm.block_causal import (

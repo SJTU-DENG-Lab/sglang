@@ -19,6 +19,7 @@ class DllmConfig:
         delete_token_id: int | None = None,
         split_token_id: int | None = None,
         block_buffer_size: int = 0,
+        block_causal_attn: bool = False,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -31,10 +32,15 @@ class DllmConfig:
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
         self.block_buffer_size = int(block_buffer_size)
+        self.block_causal_attn = bool(block_causal_attn)
 
     @property
     def block_buffer_enabled(self) -> bool:
         return self.block_buffer_size > 0
+
+    @property
+    def block_causal_attn_enabled(self) -> bool:
+        return self.block_causal_attn or self.block_buffer_enabled
 
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls
@@ -252,4 +258,5 @@ class DllmConfig:
             delete_token_id=delete_token_id,
             split_token_id=split_token_id,
             block_buffer_size=block_buffer_size,
+            block_causal_attn=bool(getattr(cfg, "dllm_block_causal_attn", False)),
         )
