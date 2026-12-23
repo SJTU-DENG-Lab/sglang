@@ -139,8 +139,9 @@ class TestBlockBufferTransitions(unittest.TestCase):
         # Real query block sees prefix and itself but not dummy keys.
         self.assertEqual(mask[0], [True, True, True, True, False, False])
         # Dummy query rows only attend to themselves.
-        self.assertEqual(mask[2], [False] * 5 + [True])
-        self.assertEqual(mask[3], [False] * 5 + [True])
+        # Dummy query rows only attend to themselves.
+        self.assertEqual(mask[2], [False] * 4 + [True, False])
+        self.assertEqual(mask[3], [False] * 4 + [False, True])
 
 
 if __name__ == "__main__":
