@@ -907,6 +907,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens = seq_lens_tensor
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
+        if self.is_dllm() and getattr(
+            self.dllm_config, "block_buffer_enabled", False
+        ):
+            self.dllm_dummy_blocks = [
+                tuple(getattr(req.dllm_block_buffer, "dummy_block_indices", ()))
+                if getattr(req, "dllm_block_buffer", None) is not None
+                else ()
+                for req in reqs
+            ]
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
