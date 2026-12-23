@@ -53,6 +53,29 @@ def handle_dllm_inference(server_args: Any):
                 ),
             )
 
+    if getattr(cfg, "dllm_block_buffer_size", None):
+        if (
+            cfg.cuda_graph_config.decode.backend != Backend.DISABLED
+            or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+        ):
+            logger.warning(
+                "CUDA graph is disabled for the experimental dLLM Block Buffer path"
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dllm_inference",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                ),
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dllm_inference",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
+
     run_post_process_pass(server_args, _dllm_overlap_disable)
 
     # The page-size alignment + block-size cap for dllm moved to the
