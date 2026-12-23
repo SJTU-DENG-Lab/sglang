@@ -117,13 +117,18 @@ class ReqDllmMixin:
             context_end=self.dllm_block_offset,
         )
 
+    def _default_buffer_slots(self: Req) -> int:
+        if self.dllm_config.is_pp_scheduler:
+            return self.dllm_buffer_runnable_slots()
+        return self.dllm_block_buffer.buffer_size
+
     def next_dllm_step(self: Req) -> DllmStep:
         if self.is_dllm_block_buffer():
             if self.dllm_block_buffer is not None:
                 slots = (
                     self.dllm_buffer_scheduled_slots
                     if self.dllm_buffer_scheduled_slots is not None
-                    else self.dllm_block_buffer.buffer_size
+                    else self._default_buffer_slots()
                 )
                 return DllmStep(
                     start=self.prefix_len,
@@ -142,7 +147,7 @@ class ReqDllmMixin:
                 slots = (
                     self.dllm_buffer_scheduled_slots
                     if self.dllm_buffer_scheduled_slots is not None
-                    else self.dllm_block_buffer.buffer_size
+                    else self._default_buffer_slots()
                 )
                 return DllmStep(
                     start=self.prefix_len,

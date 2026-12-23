@@ -20,6 +20,7 @@ class DllmConfig:
         split_token_id: int | None = None,
         block_buffer_size: int = 0,
         block_causal_attn: bool = False,
+        scheduler_mode: str = "legacy",
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -33,10 +34,21 @@ class DllmConfig:
         self.split_token_id = split_token_id
         self.block_buffer_size = int(block_buffer_size)
         self.block_causal_attn = bool(block_causal_attn)
+        if scheduler_mode not in ("legacy", "block_buffer", "pp"):
+            raise ValueError(
+                f"dllm_scheduler must be one of legacy|block_buffer|pp, got {scheduler_mode!r}"
+            )
+        if self.block_buffer_size > 0 and scheduler_mode == "legacy":
+            scheduler_mode = "block_buffer"
+        self.scheduler_mode = scheduler_mode
 
     @property
     def block_buffer_enabled(self) -> bool:
         return self.block_buffer_size > 0
+
+    @property
+    def is_pp_scheduler(self) -> bool:
+        return self.scheduler_mode == "pp"
 
     @property
     def block_causal_attn_enabled(self) -> bool:
@@ -113,6 +125,15 @@ class DllmConfig:
         if block_buffer_size < 0:
             raise ValueError(
                 f"dllm_block_buffer_size must be positive, got {block_buffer_size}"
+            )
+        scheduler_mode = getattr(cfg, "dllm_scheduler", "legacy") or "legacy"
+        if scheduler_mode not in ("legacy", "block_buffer", "pp"):
+            raise ValueError(
+                f"dllm_scheduler must be one of legacy|block_buffer|pp, got {scheduler_mode!r}"
+            )
+        if scheduler_mode in ("block_buffer", "pp") and block_buffer_size <= 0:
+            raise ValueError(
+                f"--dllm-scheduler {scheduler_mode} requires --dllm-block-buffer-size > 0"
             )
 
         from sglang.srt.dllm.algorithm import get_algorithm_cls
@@ -273,4 +294,5 @@ class DllmConfig:
             split_token_id=split_token_id,
             block_buffer_size=block_buffer_size,
             block_causal_attn=bool(getattr(cfg, "dllm_block_causal_attn", False)),
+            scheduler_mode=scheduler_mode,
         )

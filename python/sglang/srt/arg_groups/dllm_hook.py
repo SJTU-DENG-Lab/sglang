@@ -53,8 +53,10 @@ def handle_dllm_inference(server_args: Any):
                 ),
             )
 
-    if getattr(cfg, "dllm_block_buffer_size", None) or getattr(
-        cfg, "dllm_block_causal_attn", False
+    if (
+        getattr(cfg, "dllm_block_buffer_size", None)
+        or getattr(cfg, "dllm_block_causal_attn", False)
+        or getattr(cfg, "dllm_scheduler", "legacy") in ("block_buffer", "pp")
     ):
         if (
             cfg.cuda_graph_config.decode.backend != Backend.DISABLED

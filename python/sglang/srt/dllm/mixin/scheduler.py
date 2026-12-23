@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from array import array
 from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
+from sglang.srt.dllm.chunk_policy import PrefillChunkPolicy, allocate_block_chunks
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
@@ -57,9 +59,20 @@ class SchedulerDllmMixin:
             dllm_config=self.dllm_config,
             abort=self._abort_dllm_req,
         )
+        self._dllm_prefill_chunk_policy: Optional[PrefillChunkPolicy] = None
+        self._dllm_last_step_start_s: Optional[float] = None
+        self._dllm_last_step_ms: Optional[float] = None
+        if self.dllm_config is not None and self.dllm_config.is_pp_scheduler:
+            algo_cfg = self.dllm_config.algorithm_config
+            self._dllm_prefill_chunk_policy = PrefillChunkPolicy(
+                min_blocks=int(algo_cfg.get("pp_prefill_min_blocks", 1)),
+                max_blocks=int(algo_cfg.get("pp_prefill_max_blocks", 16)),
+                initial_blocks=int(algo_cfg.get("pp_prefill_initial_blocks", 4)),
+            )
 
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
         req.dllm_block = None
+        self.dllm_manager.paused_rids.discard(req.rid)
         if req.is_dllm_block_buffer() and req.kv.holds_kv:
             committed = (
                 req.dllm_block_buffer.prefix_len
@@ -126,6 +139,9 @@ class SchedulerDllmMixin:
             result.copy_done.synchronize()
 
         if getattr(batch, "dllm_is_pure_prefill", False):
+            last_start = getattr(self, "_dllm_last_step_start_s", None)
+            if last_start is not None:
+                self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
             for req in batch.reqs:
                 req.dllm_incomplete_ids = array("q")
                 req.dllm_algo_state = None
@@ -244,6 +260,9 @@ class SchedulerDllmMixin:
                     release_ops=release_ops,
                 )
             self.token_to_kv_pool_allocator.free_group_end()
+        last_start = getattr(self, "_dllm_last_step_start_s", None)
+        if last_start is not None:
+            self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
 
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
@@ -360,6 +379,7 @@ class SchedulerDllmMixin:
             sched_slots = req.dllm_buffer_scheduled_slots or buf.buffer_size
             to_cache_before = req.dllm_buffer_written_to_cache or set()
             req.dllm_buffer_written_to_cache = None
+            req.dllm_buffer_scheduled_slots = None
 
             updated_flat = result.next_token_ids[idx]
             state = algo_states[idx]
@@ -464,6 +484,9 @@ class SchedulerDllmMixin:
                 release_ops=release_ops,
             )
         self.token_to_kv_pool_allocator.free_group_end()
+        last_start = getattr(self, "_dllm_last_step_start_s", None)
+        if last_start is not None:
+            self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
 
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
@@ -543,6 +566,29 @@ class SchedulerDllmMixin:
         admission = DllmAdmission(self.dllm_config, adder)
         prefill_reqs = self.dllm_manager.get_prefill_requests()
         if prefill_reqs:
+            saved_block_tokens = adder.rem_block_tokens
+            if (
+                getattr(self.dllm_config, "is_pp_scheduler", False)
+                and getattr(self, "_dllm_prefill_chunk_policy", None) is not None
+                and adder.rem_block_tokens is not None
+            ):
+                blk = self.dllm_config.block_size
+                waiting_blocks = sum(
+                    max(1, ((req.seqlen // blk) * blk - req.prefix_len) // blk)
+                    for req in prefill_reqs
+                )
+                target_ms = float(
+                    self.dllm_config.algorithm_config.get("pp_target_step_ms", 25.0)
+                )
+                prefill_blocks = self._dllm_prefill_chunk_policy.select(
+                    waiting_blocks=waiting_blocks,
+                    last_step_ms=self._dllm_last_step_ms,
+                    target_step_ms=target_ms,
+                )
+                if prefill_blocks > 0:
+                    adder.rem_block_tokens = min(
+                        adder.rem_block_tokens, prefill_blocks * blk
+                    )
             self._process_batch_by_phase(
                 admission,
                 prefill_reqs,
@@ -554,6 +600,7 @@ class SchedulerDllmMixin:
                 if self.dllm_config.requires_separate_context_encoding:
                     return ForwardMode.EXTEND
                 return ForwardMode.DLLM_EXTEND
+            adder.rem_block_tokens = saved_block_tokens
 
             # A blocked prefill may need KV held by a decode, even between
             # denoising blocks. A retained canvas can also run with no free KV.
@@ -564,9 +611,12 @@ class SchedulerDllmMixin:
             ]
             admission.add_staged_reqs(holders)
         else:
+            decode_reqs = self.dllm_manager.get_decode_requests()
+            if getattr(self.dllm_config, "is_pp_scheduler", False):
+                decode_reqs = self._plan_pp_decode_reqs(decode_reqs)
             self._process_batch_by_phase(
                 admission,
-                self.dllm_manager.get_decode_requests(),
+                decode_reqs,
                 DllmReqPhase.STAGING_DECODE,
                 DllmReqPhase.INCOMING_DECODE,
                 running_batch=running_batch,
@@ -579,6 +629,42 @@ class SchedulerDllmMixin:
         ):
             self._retract_stalled_dllm_request()
         return ForwardMode.DLLM_EXTEND
+
+    def _plan_pp_decode_reqs(self: Scheduler, decode_reqs: List[Req]) -> List[Req]:
+        """Assign per-request runnable block chunks in PP mode (zero dummy slots)."""
+        cfg = self.dllm_config
+        algo_cfg = cfg.algorithm_config
+        default_budget = cfg.max_running_requests * cfg.block_buffer_size
+        block_budget = int(algo_cfg.get("pp_block_budget", default_budget))
+        max_blocks_per_req = int(
+            algo_cfg.get("pp_max_blocks_per_req", cfg.block_buffer_size)
+        )
+        runnable: dict[str, int] = {}
+        staged_by_rid: dict[str, Req] = {}
+        incoming: List[Req] = []
+        for req in decode_reqs:
+            if req.rid in self.dllm_manager.paused_rids:
+                continue
+            if req.dllm_phase == DllmReqPhase.STAGING_DECODE:
+                staged_by_rid[req.rid] = req
+                runnable[req.rid] = req.dllm_buffer_runnable_slots()
+            else:
+                incoming.append(req)
+        if not runnable:
+            return incoming
+        allocation = allocate_block_chunks(
+            runnable,
+            block_budget=block_budget,
+            max_blocks_per_request=max_blocks_per_req,
+        )
+        selected: List[Req] = []
+        for rid, alloc_blocks in allocation.items():
+            if alloc_blocks > 0:
+                req = staged_by_rid[rid]
+                req.dllm_buffer_scheduled_slots = alloc_blocks
+                selected.append(req)
+        selected.extend(incoming)
+        return selected
 
     def _retract_stalled_dllm_request(self: Scheduler) -> None:
         """Free one row only when no outstanding work can make progress."""
@@ -672,21 +758,23 @@ class SchedulerDllmMixin:
             dllm_config=self.dllm_config,
         )
         new_batch.prepare_for_extend()
+        self._dllm_last_step_start_s = time.perf_counter()
         if (
             self.dllm_config is not None
             and self.dllm_config.block_buffer_enabled
-            and not new_batch.dllm_is_pure_prefill
         ):
             blk = self.dllm_config.block_size
-            for req, ext_len in zip(new_batch.reqs, new_batch.extend_lens):
-                if req.dllm_block_buffer is not None:
-                    # Store block_ids (not slot indices!) of TO_CACHE blocks before forward.
-                    req.dllm_buffer_written_to_cache = {
-                        req.dllm_block_buffer.blocks[i].block_id
-                        for i in req.dllm_block_buffer.to_cache_block_indices
-                        if i < ext_len // blk
-                    }
-                    req.dllm_buffer_scheduled_slots = ext_len // blk
+            self.dllm_manager.record_step_stats(new_batch, blk)
+            if not new_batch.dllm_is_pure_prefill:
+                for req, ext_len in zip(new_batch.reqs, new_batch.extend_lens):
+                    if req.dllm_block_buffer is not None:
+                        # Store block_ids (not slot indices!) of TO_CACHE blocks before forward.
+                        req.dllm_buffer_written_to_cache = {
+                            req.dllm_block_buffer.blocks[i].block_id
+                            for i in req.dllm_block_buffer.to_cache_block_indices
+                            if i < ext_len // blk
+                        }
+                        req.dllm_buffer_scheduled_slots = ext_len // blk
         self.sampling_params_pool.write(new_batch.reqs)
         new_batch.forward_mode = forward_mode
         new_batch.decoding_reqs = None
@@ -715,6 +803,16 @@ class SchedulerDllmMixin:
             adder.memory_budget, num_candidates=len(reqs)
         ) as scan:
             for req in reqs:
+                if (
+                    getattr(self.dllm_config, "block_buffer_enabled", False)
+                    and adder.can_run_list
+                    and req.is_dllm_prefill()
+                    and any(
+                        r.dllm_block_buffer is not None for r in adder.can_run_list
+                    )
+                ):
+                    # Keep pure-prefill batches separate from Block Buffer decode batches.
+                    break
                 with scan.match(req) as scope:
                     held = sum(r.kv.holds_kv for r in adder.can_run_list)
                     if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
@@ -787,6 +885,33 @@ class DllmManager:
         self.dllm_config = dllm_config
         self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
         self._abort_one = abort
+        self.paused_rids: Set[str] = set()
+        self.total_steps = 0
+        self.total_physical_blocks = 0
+        self.total_dummy_blocks = 0
+        self.total_prefill_blocks = 0
+
+    def pause_request(self, rid: str) -> None:
+        self.paused_rids.add(rid)
+
+    def resume_request(self, rid: str) -> None:
+        self.paused_rids.discard(rid)
+
+    def record_step_stats(self, batch: ScheduleBatch, block_size: int) -> None:
+        self.total_steps += 1
+        phys = sum(ext // block_size for ext in batch.extend_lens)
+        self.total_physical_blocks += phys
+        if batch.dllm_is_pure_prefill:
+            self.total_prefill_blocks += phys
+        elif batch.dllm_dummy_blocks is not None:
+            self.total_dummy_blocks += sum(len(d) for d in batch.dllm_dummy_blocks)
+
+    @property
+    def dummy_token_ratio(self) -> float:
+        decode_blocks = self.total_physical_blocks - self.total_prefill_blocks
+        if decode_blocks <= 0:
+            return 0.0
+        return self.total_dummy_blocks / decode_blocks
 
     def get_prefill_requests(self) -> List[Req]:
         """Get all prefill requests from waiting queue."""

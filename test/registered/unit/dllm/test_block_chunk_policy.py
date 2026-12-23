@@ -76,5 +76,35 @@ class TestAllocateBlockChunks(unittest.TestCase):
         )
 
 
+class TestDllmSchedulerModeConfig(unittest.TestCase):
+    def test_scheduler_mode_and_pp_flag(self):
+        from sglang.srt.dllm.config import DllmConfig
+
+        leg = DllmConfig("JointThreshold", {}, 32, 156895, 4)
+        self.assertEqual(leg.scheduler_mode, "legacy")
+        self.assertFalse(leg.is_pp_scheduler)
+
+        buf = DllmConfig(
+            "BlockBufferJointThreshold", {}, 32, 156895, 4, block_buffer_size=4
+        )
+        self.assertEqual(buf.scheduler_mode, "block_buffer")
+        self.assertFalse(buf.is_pp_scheduler)
+
+        pp = DllmConfig(
+            "BlockBufferJointThreshold",
+            {},
+            32,
+            156895,
+            4,
+            block_buffer_size=4,
+            scheduler_mode="pp",
+        )
+        self.assertEqual(pp.scheduler_mode, "pp")
+        self.assertTrue(pp.is_pp_scheduler)
+
+        with self.assertRaises(ValueError):
+            DllmConfig("JointThreshold", {}, 32, 156895, 4, scheduler_mode="invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

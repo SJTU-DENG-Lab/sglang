@@ -1411,6 +1411,11 @@ class ExecDllm(msgspec.Struct):
         bool,
         "Use the explicit block-causal attention mask path for dLLM prefill (experimental; requires a FlashInfer CUDA backend).",
     ] = False
+    dllm_scheduler: A[
+        str,
+        "Scheduler mode for diffusion LLMs: 'legacy' (default single-block), 'block_buffer' (fixed-window Block Buffer), or 'pp' (block-chunk scheduling without physical dummy padding).",
+        dict(choices=["legacy", "block_buffer", "pp"]),
+    ] = "legacy"
 
 
 class ExecDeterministic(msgspec.Struct):
