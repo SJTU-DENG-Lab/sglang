@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import unittest
 
+try:
+    import torch
+except Exception:  # pragma: no cover
+    torch = None
+
 from sglang.srt.dllm.block_buffer import BlockStatus, DllmBlockBuffer
 from sglang.srt.dllm.block_buffer_step import (
     SlotJointThresholdState,
@@ -139,6 +144,38 @@ class TestBufferJointThreshold(unittest.TestCase):
         self.assertEqual(buffer.prepare_to_cache(), [buffer.blocks[0].block_id])
         self.assertEqual(buffer.blocks[0].status, BlockStatus.TO_CACHE)
         self.assertEqual(buffer.blocks[1].status, BlockStatus.DUMMY)
+
+
+@unittest.skipIf(torch is None, "torch is required for the torch adapter test")
+class TestJointThresholdTorchAdapter(unittest.TestCase):
+    def test_inactive_slots_are_untouched(self):
+        from sglang.srt.dllm.block_buffer_torch import (
+            block_buffer_joint_threshold_step_torch,
+        )
+
+        block_size = 2
+        input_ids = torch.tensor([0, 0, 7, 7], dtype=torch.int64)
+        logits = torch.zeros((4, 3), dtype=torch.float32)
+        for row in range(4):
+            logits[row, 2] = 10.0
+        prompt_masks = torch.zeros((2, block_size), dtype=torch.bool)
+        finished = torch.zeros(2, dtype=torch.bool)
+        post_edit_steps = torch.zeros(2, dtype=torch.int32)
+        active_mask = torch.tensor([True, False])
+        updated, finished_out, steps = block_buffer_joint_threshold_step_torch(
+            input_ids,
+            logits,
+            prompt_masks,
+            finished,
+            post_edit_steps,
+            active_mask,
+            mask_id=0,
+            block_size=block_size,
+            threshold=0.5,
+        )
+        self.assertEqual(updated.tolist(), [2, 2, 7, 7])
+        self.assertEqual(finished_out.tolist(), [False, False])
+        self.assertEqual(steps.tolist(), [0, 0])
 
 
 if __name__ == "__main__":
