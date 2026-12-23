@@ -106,9 +106,29 @@ class DllmConfig:
         else:
             raise RuntimeError(f"Unknown diffusion LLM: {arch}")
 
+        block_buffer_size = (
+            0
+            if cfg.dllm_block_buffer_size is None
+            else int(cfg.dllm_block_buffer_size)
+        )
+        if block_buffer_size < 0:
+            raise ValueError(
+                f"dllm_block_buffer_size must be positive, got {block_buffer_size}"
+            )
+
         from sglang.srt.dllm.algorithm import get_algorithm_cls
 
         algorithm_cls = get_algorithm_cls(cfg.dllm_algorithm)
+        is_buffer_algorithm = cfg.dllm_algorithm == "BlockBufferJointThreshold"
+        if block_buffer_size > 0 and not is_buffer_algorithm:
+            raise ValueError(
+                "dllm_block_buffer_size requires --dllm-algorithm "
+                "BlockBufferJointThreshold"
+            )
+        if is_buffer_algorithm and block_buffer_size <= 0:
+            raise ValueError(
+                "BlockBufferJointThreshold requires --dllm-block-buffer-size > 0"
+            )
         required_algorithm = params.get("algorithm")
         if required_algorithm is not None and required_algorithm != cfg.dllm_algorithm:
             raise ValueError(
@@ -229,11 +249,6 @@ class DllmConfig:
                 "set it to the checkpoint value."
             )
 
-        block_buffer_size = 0 if cfg.dllm_block_buffer_size is None else int(cfg.dllm_block_buffer_size)
-        if block_buffer_size < 0:
-            raise ValueError(
-                f"dllm_block_buffer_size must be positive, got {block_buffer_size}"
-            )
         if block_buffer_size > 0:
             if algorithm_cls.requires_separate_context_encoding:
                 raise ValueError(

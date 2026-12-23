@@ -77,6 +77,16 @@ def handle_dllm_inference(server_args: Any):
                     cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
                 ),
             )
+    if getattr(cfg, "dllm_block_buffer_size", None):
+        if not getattr(cfg, "disable_overlap_schedule", True):
+            logger.warning(
+                "Overlap scheduling is disabled for the experimental dLLM Block Buffer path"
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dllm_inference",
+                disable_overlap_schedule=True,
+            )
 
     run_post_process_pass(server_args, _dllm_overlap_disable)
 
