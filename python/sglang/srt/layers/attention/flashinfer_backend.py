@@ -177,6 +177,7 @@ class PrefillMetadata:
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
     ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
+    block_causal: bool = False
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -1225,6 +1226,11 @@ class FlashInferAttnBackend(AttentionBackend):
             )
         else:
             prefix_lens = forward_batch.extend_prefix_lens
+            block_causal_mask = getattr(forward_batch, "dllm_block_causal_mask", None)
+            if block_causal_mask is not None and self.enable_mis:
+                raise RuntimeError(
+                    "dLLM block-causal attention does not support multi-item scoring"
+                )
 
             # Disable ragged wrapper and ensure prefix handling for multimodal and multi-item scoring
             if self.is_multimodal or self.enable_mis:
@@ -1234,6 +1240,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 # 2. Paged wrapper provides better control over attention masking needed
                 #    for respecting item boundaries in multi-item sequences
                 # 3. Custom masking logic conflicts with ragged wrapper's assumptions
+                use_ragged = False
+                extend_no_prefix = False
+            elif block_causal_mask is not None:
                 use_ragged = False
                 extend_no_prefix = False
             else:
@@ -1266,7 +1275,11 @@ class FlashInferAttnBackend(AttentionBackend):
                 spec_info=None,
                 fixed_split_size=self.prefill_split_tile_size,
                 multi_item_params=multi_item_params,
-                cross_attention_custom_mask=forward_batch.cross_attention_custom_mask,
+                cross_attention_custom_mask=(
+                    block_causal_mask
+                    if block_causal_mask is not None
+                    else forward_batch.cross_attention_custom_mask
+                ),
                 extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
                 custom_kv_indices=self.dq_page_table,
                 plan=forward_batch.iteration_ids,
@@ -1277,6 +1290,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 extend_no_prefix,
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
+                block_causal=block_causal_mask is not None,
             )
 
     def init_cuda_graph_state(
@@ -1672,6 +1686,7 @@ class FlashInferAttnBackend(AttentionBackend):
             causal = (
                 not layer.is_cross_attention
                 and layer.attn_type != AttentionType.ENCODER_ONLY
+                and not self.forward_metadata.block_causal
             )
             o = prefill_wrapper_paged.forward(
                 q.view(-1, layer.tp_q_head_num, layer.head_dim),

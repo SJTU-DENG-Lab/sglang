@@ -580,6 +580,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Diffusion LLM
     dllm_config: Optional[DllmConfig] = None
+    # Optional per-request DUMMY block indices for the dLLM Block Buffer path.
+    dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
 
     # === Host metadata crossing to ForwardBatch (CPU lists / mirrors) ===
     seq_lens_cpu: torch.Tensor = None  # shape: [b], int64

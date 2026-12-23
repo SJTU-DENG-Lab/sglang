@@ -725,6 +725,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # dLLM committed positions are immutable, including literal mask-token IDs.
     # None when no request in the batch has a literal mask ID.
     dllm_prompt_mask: Optional[torch.Tensor] = None
+    # Block-buffer dLLM path: explicit block-causal mask over prefix + query blocks.
+    dllm_block_causal: bool = False
+    dllm_block_causal_mask: Optional[torch.Tensor] = None
 
     # For extend
     extend_num_tokens: Optional[int] = None
@@ -1370,6 +1373,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ).to(device, non_blocking=True)
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
+                if (
+                    batch.dllm_config is not None
+                    and batch.dllm_config.block_buffer_enabled
+                    and ret.forward_mode.is_dllm_extend()
+                ):
+                    from sglang.srt.dllm.block_causal import (
+                        batch_block_causal_custom_mask,
+                    )
+
+                    block_mask = batch_block_causal_custom_mask(
+                        batch.dllm_config.block_size,
+                        extend_prefix_lens,
+                        extend_seq_lens,
+                        dummy_blocks_per_req=batch.dllm_dummy_blocks,
+                    )
+                    ret.dllm_block_causal = True
+                    ret.dllm_block_causal_mask = torch.tensor(
+                        block_mask, dtype=torch.uint8, device=device
+                    )
             else:
                 # gpu_only: device tensors handed in directly; leave *_cpu unset.
                 assert isinstance(extend_seq_lens, torch.Tensor)
