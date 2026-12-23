@@ -3415,12 +3415,21 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         v_scale: Optional[float] = None,
         layer_id_override: Optional[int] = None,
         dcp_kv_mask: Optional[torch.Tensor] = None,
+        skip_negative_loc: bool = False,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
         self._check_physical_write_loc(loc_info, "set_kv_buffer (MHA)")
         # Catch stale slot ids here instead of as illegal-addr / silent KV
         # corruption in the store_kvcache write (gated on SGLANG_ENABLE_ASYNC_ASSERT).
-        maybe_detect_oob(loc, 0, self.size + self.page_size, "set_kv_buffer (MHA)")
+        if skip_negative_loc:
+            maybe_detect_oob(
+                loc.clamp_min(0),
+                0,
+                self.size + self.page_size,
+                "set_kv_buffer (MHA, skip_negative_loc)",
+            )
+        else:
+            maybe_detect_oob(loc, 0, self.size + self.page_size, "set_kv_buffer (MHA)")
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
@@ -3476,6 +3485,24 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)
             cache_v = cache_v.view(self.store_dtype)
+
+        if skip_negative_loc:
+            from sglang.kernels.ops.kvcache.dllm_kv_store import (
+                store_kv_cache_skip_neg,
+            )
+
+            k_buf = self.k_buffer[layer_id - self.start_layer]
+            v_buf = self.v_buffer[layer_id - self.start_layer]
+            store_kv_cache_skip_neg(
+                cache_k,
+                cache_v,
+                k_buf,
+                v_buf,
+                loc,
+                page_size=self.page_size,
+                use_hnd=self.use_hnd,
+            )
+            return
 
         if dcp_kv_mask is not None:
             N, H, D = cache_k.shape

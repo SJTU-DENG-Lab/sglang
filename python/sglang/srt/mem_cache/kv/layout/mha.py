@@ -464,6 +464,7 @@ class MHAView(MHAKVView):
         v_scale: Optional[float] = None,
         layer_id_override: Optional[int] = None,
         dcp_kv_mask: Optional[torch.Tensor] = None,
+        skip_negative_loc: bool = False,
     ) -> None:
         """Stores one layer's K and V rows at physical ids ``loc_info``."""
         loc, _, _ = unwrap_write_loc(loc_info)
@@ -473,7 +474,17 @@ class MHAView(MHAKVView):
                 "Hand the view KVWriteLoc(loc, physical=True) with ids in its "
                 "sub-pool's space."
             )
-        maybe_detect_oob(loc, 0, self.size + self.page_size, "set_kv_buffer (MHA view)")
+        if skip_negative_loc:
+            maybe_detect_oob(
+                loc.clamp_min(0),
+                0,
+                self.size + self.page_size,
+                "set_kv_buffer (MHA view, skip_negative_loc)",
+            )
+        else:
+            maybe_detect_oob(
+                loc, 0, self.size + self.page_size, "set_kv_buffer (MHA view)"
+            )
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
@@ -526,6 +537,21 @@ class MHAView(MHAKVView):
             cache_v = cache_v.view(self.store_dtype)
         k_buf = self.k_buffer[layer_id - self.start_layer]
         v_buf = self.v_buffer[layer_id - self.start_layer]
+        if skip_negative_loc:
+            from sglang.kernels.ops.kvcache.dllm_kv_store import (
+                store_kv_cache_skip_neg,
+            )
+
+            store_kv_cache_skip_neg(
+                cache_k,
+                cache_v,
+                k_buf,
+                v_buf,
+                loc,
+                page_size=self.page_size,
+                use_hnd=False,
+            )
+            return
         if dcp_kv_mask is not None:
             n, h, d = cache_k.shape
             masked_set_kv_buffer_kernel[(n,)](

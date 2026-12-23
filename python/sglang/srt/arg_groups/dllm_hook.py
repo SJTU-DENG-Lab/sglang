@@ -26,38 +26,13 @@ def handle_dllm_inference(server_args: Any):
         return
     from sglang.srt.dllm.algorithm import get_algorithm_cls
 
-    run_post_process_pass(server_args, _dllm_attention_backend)
-    get_algorithm_cls(cfg.dllm_algorithm).configure_server_args(server_args)
-
-    # DLLM CUDA graphs are disabled on AMD/HIP.
-    if get_platform().is_hip:
-        if (
-            cfg.cuda_graph_config.decode.backend != Backend.DISABLED
-            or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
-        ):
-            logger.warning(
-                "Cuda graph is disabled for diffusion LLM inference on AMD GPUs"
-            )
-            declare_resolution(
-                server_args,
-                "_handle_dllm_inference",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
-                ),
-            )
-            declare_resolution(
-                server_args,
-                "_handle_dllm_inference",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-                ),
-            )
-
-    if (
+    is_block_causal_or_buffer = bool(
         getattr(cfg, "dllm_block_buffer_size", None)
         or getattr(cfg, "dllm_block_causal_attn", False)
         or getattr(cfg, "dllm_scheduler", "legacy") in ("block_buffer", "pp")
-    ):
+    )
+
+    if is_block_causal_or_buffer:
         if (
             cfg.cuda_graph_config.decode.backend != Backend.DISABLED
             or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
@@ -85,6 +60,33 @@ def handle_dllm_inference(server_args: Any):
                 server_args,
                 "_handle_dllm_inference",
                 disable_overlap_schedule=True,
+            )
+
+    run_post_process_pass(server_args, _dllm_attention_backend)
+    get_algorithm_cls(cfg.dllm_algorithm).configure_server_args(server_args)
+
+    # DLLM CUDA graphs are disabled on AMD/HIP.
+    if get_platform().is_hip:
+        if (
+            cfg.cuda_graph_config.decode.backend != Backend.DISABLED
+            or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+        ):
+            logger.warning(
+                "Cuda graph is disabled for diffusion LLM inference on AMD GPUs"
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dllm_inference",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                ),
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dllm_inference",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
             )
 
     run_post_process_pass(server_args, _dllm_overlap_disable)

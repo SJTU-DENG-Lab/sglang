@@ -468,6 +468,10 @@ def _fwd_kernel(
     aux0_stride_t=0,
     aux0_stride_h=0,
     aux0_len=0,
+    valid_extend_lens_ptr=None,
+    IS_BLOCK_CAUSAL: tl.constexpr = False,
+    DLLM_BLOCK_SIZE: tl.constexpr = 0,
+    HAS_VALID_EXTEND_LENS: tl.constexpr = False,
 ):
     if USE_COMPACT_TILE_GRID:
         output_tile = tl.program_id(0)
@@ -510,6 +514,37 @@ def _fwd_kernel(
     if cur_block_m * BLOCK_M >= cur_seq_len_extend:
         return
 
+    cur_seq_valid_extend = cur_seq_len_extend
+    if HAS_VALID_EXTEND_LENS:
+        cur_seq_valid_extend = tl.minimum(
+            cur_seq_len_extend, tl.load(valid_extend_lens_ptr + cur_seq)
+        )
+        if cur_block_m * BLOCK_M >= cur_seq_valid_extend:
+            offs_m_zero = tl.arange(0, BLOCK_M)
+            offs_dv_zero = tl.arange(0, BLOCK_DV)
+            mask_m_zero = (cur_block_m * BLOCK_M + offs_m_zero) < cur_seq_len_extend
+            mask_dv_zero = offs_dv_zero < Lv
+            offs_o_zero = (
+                (cur_seq_extend_start_idx + cur_block_m * BLOCK_M + offs_m_zero[:, None])
+                * stride_obs
+                + cur_head * stride_oh
+                + offs_dv_zero[None, :]
+            )
+            zeros = tl.zeros([BLOCK_M, BLOCK_DV], dtype=tl.float32)
+            if STORE_TRANSPOSE:
+                tl.store(
+                    O_Extend + offs_o_zero.T,
+                    zeros.T,
+                    mask=(mask_m_zero[:, None] & mask_dv_zero[None, :]).T,
+                )
+            else:
+                tl.store(
+                    O_Extend + offs_o_zero,
+                    zeros,
+                    mask=mask_m_zero[:, None] & mask_dv_zero[None, :],
+                )
+            return
+
     if USE_CUSTOM_MASK:
         cur_seq_mask_start_idx = tl.load(mask_indptr + cur_seq)
     block_boundary = -1
@@ -527,6 +562,11 @@ def _fwd_kernel(
     offs_dv = tl.arange(0, BLOCK_DV)
     offs_m = tl.arange(0, BLOCK_M)
     mask_m = (cur_block_m * BLOCK_M + offs_m) < cur_seq_len_extend
+    valid_m = (
+        (cur_block_m * BLOCK_M + offs_m) < cur_seq_valid_extend
+        if HAS_VALID_EXTEND_LENS
+        else mask_m
+    )
 
     mask_d = offs_d < Lq
     mask_dv = offs_dv < Lv
@@ -574,7 +614,7 @@ def _fwd_kernel(
         start_n = tl.multiple_of(start_n, BLOCK_N_PREFIX)
         mask_n = (start_n + offs_n_prefix) < cur_seq_len_prefix
 
-        final_mask = mask_m[:, None] & mask_n[None, :]
+        final_mask = valid_m[:, None] & mask_n[None, :]
         if USE_CUSTOM_MASK and not SKIP_PREFIX_CUSTOM_MASK:
             custom_mask = tl.load(
                 mask_ptr
@@ -750,16 +790,26 @@ def _fwd_kernel(
 
             e_max = n_e_max
 
-    # stage 2: compute the triangle part
+    # stage 2: compute the triangle / block-causal part
 
-    cur_block_m_end = (
-        cur_seq_len_extend
-        if not IS_CAUSAL
-        else tl.minimum(cur_seq_len_extend, (cur_block_m + 1) * BLOCK_M)
-    )
+    if IS_BLOCK_CAUSAL:
+        q_last = tl.minimum(
+            cur_seq_valid_extend - 1, (cur_block_m + 1) * BLOCK_M - 1
+        )
+        q_last = tl.maximum(q_last, 0)
+        cur_block_m_end = tl.minimum(
+            cur_seq_valid_extend,
+            (q_last // DLLM_BLOCK_SIZE + 1) * DLLM_BLOCK_SIZE,
+        )
+    else:
+        cur_block_m_end = (
+            cur_seq_valid_extend
+            if not IS_CAUSAL
+            else tl.minimum(cur_seq_valid_extend, (cur_block_m + 1) * BLOCK_M)
+        )
     if USE_BLOCK_MASK:
         cur_block_m_end = tl.where(
-            block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
+            block_boundary >= 0, cur_seq_valid_extend, cur_block_m_end
         )
     extend_end = 0 if SKIP_EXTEND else cur_block_m_end
     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
@@ -775,7 +825,7 @@ def _fwd_kernel(
         start_n = tl.multiple_of(start_n, BLOCK_N)
         mask_n = (start_n + offs_n) < cur_block_m_end
 
-        final_mask = mask_m[:, None] & mask_n[None, :]
+        final_mask = valid_m[:, None] & mask_n[None, :]
         if USE_CUSTOM_MASK:
             custom_mask = tl.load(
                 mask_ptr
@@ -786,12 +836,17 @@ def _fwd_kernel(
                 + cur_seq_len_prefix
                 + start_n
                 + offs_n[None, :],
-                mask=(mask_m[:, None] & mask_n[None, :]),
+                mask=(valid_m[:, None] & mask_n[None, :]),
                 other=0,
             )
             # int8 -> i1 before the &=; see the prefix loop above.
-            custom_mask = (custom_mask != 0) & mask_m[:, None] & mask_n[None, :]
+            custom_mask = (custom_mask != 0) & valid_m[:, None] & mask_n[None, :]
             final_mask &= custom_mask
+        elif IS_BLOCK_CAUSAL:
+            q_blk = (cur_block_m * BLOCK_M + offs_m[:, None]) // DLLM_BLOCK_SIZE
+            k_blk = (start_n + offs_n[None, :]) // DLLM_BLOCK_SIZE
+            mask_block_causal = (k_blk <= q_blk) & valid_m[:, None] & mask_n[None, :]
+            final_mask &= mask_block_causal
         elif IS_CAUSAL:
             mask_causual = (cur_block_m * BLOCK_M + offs_m[:, None]) >= (
                 start_n + offs_n[None, :]
@@ -805,10 +860,10 @@ def _fwd_kernel(
                     (k_abs < block_boundary)
                     | ((q_abs >= block_boundary) & (k_abs < block_end))
                 )
-            mask_causual &= mask_m[:, None] & mask_n[None, :]
+            mask_causual &= valid_m[:, None] & mask_n[None, :]
             final_mask &= mask_causual
         else:
-            mask_non_causal = mask_m[:, None] & mask_n[None, :]
+            mask_non_causal = valid_m[:, None] & mask_n[None, :]
             final_mask &= mask_non_causal
 
         if SLIDING_WINDOW_SIZE > 0:
@@ -948,18 +1003,304 @@ def _fwd_kernel(
         + offs_dv[None, :]
     )
     deno_safe = tl.where(no_kv, 1.0, deno)
+    out_val = (
+        tl.where(valid_m[:, None], acc / deno_safe[:, None], 0.0)
+        if HAS_VALID_EXTEND_LENS
+        else (acc / deno_safe[:, None])
+    )
     if STORE_TRANSPOSE:
         tl.store(
             O_Extend + offs_o.T,
-            (acc / deno_safe[:, None]).T,
+            out_val.T,
             mask=(mask_m[:, None] & mask_dv[None, :]).T,
         )
     else:
         tl.store(
             O_Extend + offs_o,
-            acc / deno_safe[:, None],
+            out_val,
             mask=mask_m[:, None] & mask_dv[None, :],
         )
+
+
+@triton.jit
+def _fwd_kernel_dllm_gqa_grouped(
+    Q_Extend,
+    K_Extend,
+    V_Extend,
+    O_Extend,
+    K_Buffer,
+    V_Buffer,
+    qo_indptr,
+    kv_indptr,
+    kv_indices,
+    valid_extend_lens_ptr,
+    sm_scale,
+    k_scale,
+    v_scale,
+    stride_qbs,
+    stride_qh,
+    stride_kbs,
+    stride_kh,
+    stride_vbs,
+    stride_vh,
+    stride_obs,
+    stride_oh,
+    stride_buf_kbs,
+    stride_buf_kh,
+    stride_buf_vbs,
+    stride_buf_vh,
+    stride_buf_kpage,
+    stride_buf_ktok,
+    stride_buf_vpage,
+    stride_buf_vtok,
+    SLIDING_WINDOW_SIZE: tl.constexpr,
+    logit_cap: tl.constexpr,
+    KV_GROUP_NUM: tl.constexpr,
+    Lq: tl.constexpr,
+    Lv: tl.constexpr,
+    BLOCK_DMODEL: tl.constexpr,
+    BLOCK_DV: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    DLLM_BLOCK_SIZE: tl.constexpr,
+    IS_BLOCK_CAUSAL: tl.constexpr,
+    HAS_VALID_EXTEND_LENS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr = 1,
+    IDENTITY_KV_INDICES: tl.constexpr = False,
+    BF16_DOT: tl.constexpr = False,
+):
+    """GQA-grouped block-causal extend attention kernel (ported from Diffulex).
+
+    CTA ownership is ``(req, kv_head, q_token_tile)``. Flattening
+    ``(q_token, q_head_within_kv_group)`` into ``BLOCK_M = BLOCK_Q * KV_GROUP_NUM``
+    lets one K/V tile load from HBM serve all ``KV_GROUP_NUM`` query heads.
+    """
+    cur_seq = tl.program_id(0)
+    cur_kv_head = tl.program_id(1)
+    cur_q_tile = tl.program_id(2)
+
+    cur_seq_extend_start_idx = tl.load(qo_indptr + cur_seq)
+    cur_seq_len_extend = tl.load(qo_indptr + cur_seq + 1) - cur_seq_extend_start_idx
+    cur_seq_kv_start_idx = tl.load(kv_indptr + cur_seq)
+    cur_seq_len_prefix = tl.load(kv_indptr + cur_seq + 1) - cur_seq_kv_start_idx
+
+    if cur_q_tile * BLOCK_Q >= cur_seq_len_extend:
+        return
+
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, BLOCK_DMODEL)
+    offs_dv = tl.arange(0, BLOCK_DV)
+    q_tok_in_tile = offs_m // KV_GROUP_NUM
+    q_head_in_group = offs_m % KV_GROUP_NUM
+    q_rel = cur_q_tile * BLOCK_Q + q_tok_in_tile
+    cur_head = cur_kv_head * KV_GROUP_NUM + q_head_in_group
+
+    mask_m = q_rel < cur_seq_len_extend
+    mask_d = offs_d < Lq
+    mask_dv = offs_dv < Lv
+
+    cur_seq_valid_extend = cur_seq_len_extend
+    if HAS_VALID_EXTEND_LENS:
+        cur_seq_valid_extend = tl.minimum(
+            cur_seq_len_extend, tl.load(valid_extend_lens_ptr + cur_seq)
+        )
+        if cur_q_tile * BLOCK_Q >= cur_seq_valid_extend:
+            offs_o_zero = (
+                (cur_seq_extend_start_idx + q_rel[:, None]) * stride_obs
+                + cur_head[:, None] * stride_oh
+                + offs_dv[None, :]
+            )
+            tl.store(
+                O_Extend + offs_o_zero,
+                tl.zeros([BLOCK_M, BLOCK_DV], dtype=tl.float32),
+                mask=mask_m[:, None] & mask_dv[None, :],
+            )
+            return
+
+    valid_m = q_rel < cur_seq_valid_extend if HAS_VALID_EXTEND_LENS else mask_m
+
+    offs_q = (
+        (cur_seq_extend_start_idx + q_rel[:, None]) * stride_qbs
+        + cur_head[:, None] * stride_qh
+        + offs_d[None, :]
+    )
+    q = tl.load(Q_Extend + offs_q, mask=valid_m[:, None] & mask_d[None, :], other=0.0)
+
+    offs_n = tl.arange(0, BLOCK_N)
+    acc = tl.zeros([BLOCK_M, BLOCK_DV], dtype=tl.float32)
+    deno = tl.zeros([BLOCK_M], dtype=tl.float32)
+    e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+
+    # Stage 1: attend to committed paged prefix KV (loaded once per KV group)
+    for start_n in range(0, cur_seq_len_prefix, BLOCK_N):
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+        mask_n = (start_n + offs_n) < cur_seq_len_prefix
+        final_mask = valid_m[:, None] & mask_n[None, :]
+        if SLIDING_WINDOW_SIZE > 0:
+            window_mask = (cur_seq_len_prefix + q_rel[:, None]) <= (
+                start_n + offs_n[None, :] + SLIDING_WINDOW_SIZE
+            )
+            final_mask &= window_mask
+
+        skip_tile = False
+        if SLIDING_WINDOW_SIZE > 0:
+            skip_tile = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
+
+        if not skip_tile:
+            if IDENTITY_KV_INDICES:
+                offs_kv_loc = cur_seq_kv_start_idx + start_n + offs_n
+            else:
+                offs_kv_loc = tl.load(
+                    kv_indices + cur_seq_kv_start_idx + start_n + offs_n,
+                    mask=mask_n,
+                    other=0,
+                )
+            offs_kv_loc = offs_kv_loc.to(tl.int64)
+            if PAGE_SIZE == 1:
+                offs_buf_k = (
+                    offs_kv_loc[None, :] * stride_buf_kbs
+                    + cur_kv_head * stride_buf_kh
+                    + offs_d[:, None]
+                )
+            else:
+                page_id = offs_kv_loc // PAGE_SIZE
+                tok_in_p = offs_kv_loc % PAGE_SIZE
+                offs_buf_k = (
+                    page_id[None, :] * stride_buf_kpage
+                    + tok_in_p[None, :] * stride_buf_ktok
+                    + cur_kv_head * stride_buf_kh
+                    + offs_d[:, None]
+                )
+            k = tl.load(
+                K_Buffer + offs_buf_k,
+                mask=mask_n[None, :] & mask_d[:, None],
+                other=0.0,
+            )
+            if BF16_DOT:
+                qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
+            else:
+                qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
+            qk *= sm_scale * k_scale
+            if logit_cap > 0:
+                qk = logit_cap * tanh(qk / logit_cap)
+            qk = tl.where(final_mask, qk, float("-inf"))
+
+            row_max = tl.max(qk, 1)
+            row_max_fixed = tl.where(row_max == float("-inf"), -1e20, row_max)
+            n_e_max = tl.maximum(row_max_fixed, e_max)
+            re_scale = tl.exp(e_max - n_e_max)
+            p = tl.exp(qk - n_e_max[:, None])
+            deno = deno * re_scale + tl.sum(p, 1)
+
+            if PAGE_SIZE == 1:
+                offs_buf_v = (
+                    offs_kv_loc[:, None] * stride_buf_vbs
+                    + cur_kv_head * stride_buf_vh
+                    + offs_dv[None, :]
+                )
+            else:
+                offs_buf_v = (
+                    page_id[:, None] * stride_buf_vpage
+                    + tok_in_p[:, None] * stride_buf_vtok
+                    + cur_kv_head * stride_buf_vh
+                    + offs_dv[None, :]
+                )
+            v = tl.load(
+                V_Buffer + offs_buf_v,
+                mask=mask_n[:, None] & mask_dv[None, :],
+                other=0.0,
+            )
+            if BF16_DOT:
+                dot = tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+            else:
+                dot = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
+            acc = acc * re_scale[:, None] + dot * v_scale
+            e_max = n_e_max
+
+    # Stage 2: attend to current dense extend tokens with block-causal masking
+    q_last = tl.minimum(cur_seq_valid_extend - 1, (cur_q_tile + 1) * BLOCK_Q - 1)
+    q_last = tl.maximum(q_last, 0)
+    if IS_BLOCK_CAUSAL:
+        cur_block_m_end = tl.minimum(
+            cur_seq_valid_extend,
+            (q_last // DLLM_BLOCK_SIZE + 1) * DLLM_BLOCK_SIZE,
+        )
+    else:
+        cur_block_m_end = cur_seq_valid_extend
+
+    extend_start = 0
+    if SLIDING_WINDOW_SIZE > 0:
+        extend_start = (
+            tl.maximum(cur_q_tile * BLOCK_Q - SLIDING_WINDOW_SIZE, 0) // BLOCK_N
+        ) * BLOCK_N
+
+    for start_n in range(extend_start, cur_block_m_end, BLOCK_N):
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+        mask_n = (start_n + offs_n) < cur_block_m_end
+        final_mask = valid_m[:, None] & mask_n[None, :]
+        if IS_BLOCK_CAUSAL:
+            q_blk = q_rel[:, None] // DLLM_BLOCK_SIZE
+            k_blk = (start_n + offs_n[None, :]) // DLLM_BLOCK_SIZE
+            final_mask &= k_blk <= q_blk
+        if SLIDING_WINDOW_SIZE > 0:
+            window_mask = q_rel[:, None] <= (
+                start_n + offs_n[None, :] + SLIDING_WINDOW_SIZE
+            )
+            final_mask &= window_mask
+
+        offs_k = (
+            (cur_seq_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
+            + cur_kv_head * stride_kh
+            + offs_d[:, None]
+        )
+        k = tl.load(
+            K_Extend + offs_k,
+            mask=mask_n[None, :] & mask_d[:, None],
+            other=0.0,
+        )
+        qk = tl.dot(q, k, out_dtype=tl.float32) * sm_scale
+        if logit_cap > 0:
+            qk = logit_cap * tanh(qk / logit_cap)
+        qk = tl.where(final_mask, qk, float("-inf"))
+
+        row_max = tl.max(qk, 1)
+        row_max_fixed = tl.where(row_max == float("-inf"), -1e20, row_max)
+        n_e_max = tl.maximum(row_max_fixed, e_max)
+        re_scale = tl.exp(e_max - n_e_max)
+        p = tl.exp(qk - n_e_max[:, None])
+        deno = deno * re_scale + tl.sum(p, 1)
+
+        offs_v = (
+            (cur_seq_extend_start_idx + start_n + offs_n[:, None]) * stride_vbs
+            + cur_kv_head * stride_vh
+            + offs_dv[None, :]
+        )
+        v = tl.load(
+            V_Extend + offs_v,
+            mask=mask_n[:, None] & mask_dv[None, :],
+            other=0.0,
+        )
+        acc = acc * re_scale[:, None] + tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
+        e_max = n_e_max
+
+    no_kv = deno == 0.0
+    deno_safe = tl.where(no_kv, 1.0, deno)
+    out_val = (
+        tl.where(valid_m[:, None], acc / deno_safe[:, None], 0.0)
+        if HAS_VALID_EXTEND_LENS
+        else (acc / deno_safe[:, None])
+    )
+    offs_o = (
+        (cur_seq_extend_start_idx + q_rel[:, None]) * stride_obs
+        + cur_head[:, None] * stride_oh
+        + offs_dv[None, :]
+    )
+    tl.store(
+        O_Extend + offs_o,
+        out_val,
+        mask=mask_m[:, None] & mask_dv[None, :],
+    )
 
 
 def extend_attention_fwd(
@@ -995,6 +1336,10 @@ def extend_attention_fwd(
     identity_kv_indices: bool = False,
     bf16_dot: bool = False,
     block_boundaries=None,
+    is_block_causal: bool = False,
+    dllm_block_size: int = 0,
+    valid_extend_lens=None,
+    use_gqa_grouped: Optional[bool] = None,
 ):
     """
     q_extend, k_extend, v_extend, o_extend: contiguous tensors
@@ -1211,6 +1556,120 @@ def extend_attention_fwd(
         v_buffer, page_size
     )
 
+    if is_block_causal:
+        if dllm_block_size <= 0:
+            raise ValueError(
+                f"is_block_causal=True requires positive dllm_block_size, got {dllm_block_size}"
+            )
+        num_kv_heads = k_extend.shape[1]
+        can_gqa_group = (
+            kv_group_num >= 2
+            and (kv_group_num & (kv_group_num - 1)) == 0
+            and BLOCK_DPE == 0
+            and Lq <= 256
+            and Lv <= 256
+            and not USE_CUSTOM_MASK
+            and block_boundaries is None
+            and sinks is None
+            and score_mod is None
+            and aux_tensors is None
+            and lse_extend is None
+            and xai_temperature_len <= 0
+            and not skip_prefix
+            and not skip_extend
+            and not USE_FP8_PREFIX
+            and not USE_FP8_EXTEND
+            and not _is_hip
+        )
+        if use_gqa_grouped is None:
+            # Prefer GQA-grouped CTA when query length is decode-sized (<=256)
+            # and there are enough CTAs to keep SMs fed.
+            target_block_m = 64 if Lq <= 128 else 32
+            cand_block_q = max(1, target_block_m // kv_group_num)
+            grouped_ctas = (
+                batch_size * num_kv_heads * triton.cdiv(max_len_extend, cand_block_q)
+            )
+            use_gqa_grouped = (
+                can_gqa_group and max_len_extend <= 256 and grouped_ctas >= 8
+            )
+        elif use_gqa_grouped and not can_gqa_group:
+            use_gqa_grouped = False
+
+        if use_gqa_grouped:
+            target_block_m = 64 if Lq <= 128 else 32
+            block_q = max(1, target_block_m // kv_group_num)
+            # Keep block_q <= max_len_extend rounded up to power of 2 to avoid excess row padding
+            if max_len_extend < block_q:
+                block_q = max(1, triton.next_power_of_2(max_len_extend))
+            grouped_block_m = max(16, block_q * kv_group_num)
+            block_q = grouped_block_m // kv_group_num
+            grouped_block_n = 64 if Lq <= 128 else 32
+            grouped_grid = (
+                batch_size,
+                num_kv_heads,
+                triton.cdiv(max_len_extend, block_q),
+            )
+            _fwd_kernel_dllm_gqa_grouped[grouped_grid](
+                q_extend,
+                k_extend,
+                v_extend,
+                o_extend,
+                k_buffer,
+                v_buffer,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                valid_extend_lens,
+                sm_scale,
+                k_scale,
+                v_scale,
+                q_extend.stride(0),
+                q_extend.stride(1),
+                k_extend.stride(0),
+                k_extend.stride(1),
+                v_extend.stride(0),
+                v_extend.stride(1),
+                o_extend.stride(0),
+                o_extend.stride(1),
+                k_slot_stride,
+                k_head_stride,
+                v_slot_stride,
+                v_head_stride,
+                k_page_stride,
+                k_tok_stride,
+                v_page_stride,
+                v_tok_stride,
+                SLIDING_WINDOW_SIZE=sliding_window_size,
+                logit_cap=logit_cap,
+                KV_GROUP_NUM=kv_group_num,
+                Lq=Lq,
+                Lv=Lv,
+                BLOCK_DMODEL=BLOCK_DMODEL,
+                BLOCK_DV=BLOCK_DV,
+                BLOCK_Q=block_q,
+                BLOCK_M=grouped_block_m,
+                BLOCK_N=grouped_block_n,
+                DLLM_BLOCK_SIZE=dllm_block_size,
+                IS_BLOCK_CAUSAL=True,
+                HAS_VALID_EXTEND_LENS=valid_extend_lens is not None,
+                PAGE_SIZE=page_size,
+                IDENTITY_KV_INDICES=identity_kv_indices,
+                BF16_DOT=bf16_dot,
+                num_warps=4,
+                num_stages=2,
+            )
+            return
+
+        # For non-grouped small block-causal batches (e.g. bs=1, buf=1/2 on SM80),
+        # shrink BLOCK_M from 128 to avoid 50-75% row padding waste.
+        if not use_compact_tile_grid and max_len_extend <= 64 and BLOCK_M > 64:
+            BLOCK_M = max(32, triton.next_power_of_2(max_len_extend))
+            BLOCK_N = min(BLOCK_N, 64)
+            BLOCK_N_PREFIX = min(BLOCK_N_PREFIX, 64)
+            num_warps = 4
+            num_stages = 2
+            grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
+
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
         score_mod, aux_tensors
     )
@@ -1288,6 +1747,10 @@ def extend_attention_fwd(
         aux0_stride_t=aux0_stride_t,
         aux0_stride_h=aux0_stride_h,
         aux0_len=aux0_len,
+        valid_extend_lens_ptr=valid_extend_lens,
+        IS_BLOCK_CAUSAL=is_block_causal,
+        DLLM_BLOCK_SIZE=dllm_block_size if is_block_causal else 0,
+        HAS_VALID_EXTEND_LENS=valid_extend_lens is not None,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,

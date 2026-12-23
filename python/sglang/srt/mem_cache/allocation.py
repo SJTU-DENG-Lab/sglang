@@ -448,6 +448,55 @@ def _prefix_last_locs(
     return last_locs
 
 
+def dllm_zero_write_kv_supported() -> bool:
+    """Whether the active attention backend supports Zero-Write Active KV (loc == -1)."""
+    if is_cp_sharded_padded():
+        return False
+    try:
+        prefill_backend, _ = attention_backends()
+    except Exception:
+        return False
+    return prefill_backend == "triton"
+
+
+def dllm_buffer_write_len(req: Req, extend_len: int, *, is_pure_prefill: bool) -> int:
+    """Number of leading tokens in [prefix_len, prefix_len + extend_len) that
+    must actually be committed to Paged KV under Zero-Write Active KV."""
+    if is_pure_prefill:
+        return extend_len
+    buf = getattr(req, "dllm_block_buffer", None)
+    if buf is None:
+        return extend_len
+    blk = buf.block_size
+    num_slots = extend_len // blk
+    to_cache_slots = 0
+    for i in range(min(num_slots, len(buf.blocks))):
+        if buf.blocks[i].is_to_cache:
+            to_cache_slots += 1
+        else:
+            break
+    return to_cache_slots * blk
+
+
+def uses_dllm_zero_write_kv(batch: ScheduleBatch) -> bool:
+    """True when a dLLM Block Buffer decode batch should allocate/write KV only
+    for TO_CACHE blocks and assign loc=-1 to ACTIVE/DUMMY blocks."""
+    if not batch.is_dllm():
+        return False
+    cfg = getattr(batch, "dllm_config", None)
+    if cfg is None or not getattr(cfg, "block_buffer_enabled", False):
+        return False
+    if getattr(batch, "dllm_is_pure_prefill", False):
+        return False
+    if not dllm_zero_write_kv_supported():
+        return False
+    # Guard against quantized / SWA-translating pools that rewrite loc before store.
+    token_pool = getattr(batch, "token_to_kv_pool", None)
+    if token_pool is not None and getattr(token_pool, "is_quantized_kv_cache", False):
+        return False
+    return any(getattr(req, "dllm_block_buffer", None) is not None for req in batch.reqs)
+
+
 def dllm_reusable_kv_len(req: Req, extend_len: int) -> int:
     """How many leading tokens of [prefix_len, prefix_len + extend_len) already
     have allocated slots in req's held KV row."""
@@ -529,6 +578,26 @@ def alloc_for_extend(
 
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
+
+    # Zero-Write Active KV fast path for dLLM Block Buffer on Triton backend:
+    # allocate and write physical KV slots ONLY for TO_CACHE blocks; assign
+    # loc = -1 to all ACTIVE / DUMMY tokens so they never allocate scratch KV,
+    # never write to HBM, and never pollute RadixCache.
+    if uses_dllm_zero_write_kv(batch):
+        return _alloc_for_extend_dllm_zero_write(
+            batch,
+            prefixes=prefixes,
+            prefix_tensors=prefix_tensors,
+            prefix_in_place=prefix_in_place,
+            prefix_lens_cpu=prefix_lens_cpu,
+            extend_lens_cpu=extend_lens_cpu,
+            prefix_lens_device=prefix_lens_device,
+            req_pool_indices_cpu=req_pool_indices_cpu,
+            req_pool_indices_device=req_pool_indices_device,
+            storage=storage,
+            alloc_page_size=alloc_page_size,
+            pin_memory=pin_memory,
+        )
     if reused_lens is not None and any(r > 0 for r in reused_lens):
         out_cache_loc = _alloc_extend_loc_with_kv_reuse(
             batch,
@@ -794,6 +863,154 @@ def _alloc_extend_loc_with_kv_reuse(
             fresh_ptr += fresh
 
     return torch.cat(parts)
+
+
+def _alloc_for_extend_dllm_zero_write(
+    batch: ScheduleBatch,
+    *,
+    prefixes: list[tuple[torch.Tensor, bool]],
+    prefix_tensors: list[torch.Tensor],
+    prefix_in_place: list[bool],
+    prefix_lens_cpu: torch.Tensor,
+    extend_lens_cpu: torch.Tensor,
+    prefix_lens_device: torch.Tensor,
+    req_pool_indices_cpu: torch.Tensor,
+    req_pool_indices_device: torch.Tensor,
+    storage: KVStorage | StaticKVStorage,
+    alloc_page_size: int,
+    pin_memory: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate KV slots only for committed TO_CACHE tokens; mark ACTIVE/DUMMY as -1."""
+    device = batch.device
+    is_pure_prefill = bool(getattr(batch, "dllm_is_pure_prefill", False))
+    write_lens = [
+        dllm_buffer_write_len(req, int(ext), is_pure_prefill=is_pure_prefill)
+        for req, ext in zip(batch.reqs, batch.extend_lens)
+    ]
+    total_write_tokens = sum(write_lens)
+    write_lens_cpu = torch.tensor(write_lens, dtype=torch.int64, pin_memory=pin_memory)
+    write_lens_device = write_lens_cpu.to(device, non_blocking=True)
+    committed_seq_lens_cpu = prefix_lens_cpu + write_lens_cpu
+    committed_seq_lens_device = prefix_lens_device + write_lens_device
+
+    # Handle any previously allocated scratch slots defensively (normally 0).
+    reused_write_lens = [
+        max(0, min(wl, req.kv.kv_allocated_len - int(pre)))
+        if req.kv.holds_kv and wl > 0
+        else 0
+        for req, wl, pre in zip(batch.reqs, write_lens, batch.prefix_lens)
+    ]
+
+    write_slots: Optional[torch.Tensor] = None
+    if total_write_tokens > 0:
+        if any(r > 0 for r in reused_write_lens):
+            write_slots = _alloc_extend_loc_with_kv_reuse(
+                batch,
+                reused_write_lens,
+                prefix_tensors,
+                req_pool_indices_cpu,
+                prefix_lens_cpu,
+                write_lens_cpu,
+                req_pool_indices_device,
+                alloc_page_size,
+                prefix_in_place=prefix_in_place,
+            )
+        elif alloc_page_size == 1:
+            write_slots = alloc_token_slots(batch.tree_cache, total_write_tokens)
+        else:
+            last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
+            write_slots = alloc_paged_token_slots_extend(
+                tree_cache=batch.tree_cache,
+                prefix_lens=prefix_lens_device,
+                prefix_lens_cpu=prefix_lens_cpu,
+                seq_lens=committed_seq_lens_device,
+                seq_lens_cpu=committed_seq_lens_cpu,
+                last_loc=torch.cat(last_loc),
+                extend_num_tokens=total_write_tokens,
+                req_pool_indices=req_pool_indices_device,
+                batch=batch,
+            )
+
+    # Copy any newly-matched prefixes and committed TO_CACHE slots into req_to_token.
+    need_prefix_copy = any(
+        (not in_place) and int(pre) > 0
+        for in_place, pre in zip(prefix_in_place, batch.prefix_lens)
+    )
+    if total_write_tokens > 0 or need_prefix_copy:
+        slots_for_table = (
+            write_slots
+            if write_slots is not None
+            else torch.empty((0,), dtype=torch.int64, device=device)
+        )
+        write_cache_indices(
+            slots_for_table,
+            req_pool_indices_device,
+            req_pool_indices_cpu,
+            prefix_lens_device,
+            prefix_lens_cpu,
+            committed_seq_lens_device,
+            committed_seq_lens_cpu,
+            write_lens_device,
+            write_lens_cpu,
+            prefix_tensors,
+            batch.req_to_token_pool,
+            prefix_in_place,
+        )
+
+    try:
+        batch.req_to_token_pool.alloc_aux_to_lengths(
+            req_pool_indices_cpu=req_pool_indices_cpu,
+            target_seq_lens_cpu=committed_seq_lens_cpu,
+        )
+    except Exception:
+        if write_slots is not None and not any(r > 0 for r in reused_write_lens):
+            storage.free_tokens(write_slots)
+        raise
+
+    if _is_npu:
+        maybe_write_dsv4_extend(
+            batch,
+            req_pool_indices_cpu,
+            prefix_lens_cpu,
+            committed_seq_lens_cpu,
+        )
+
+    # Build full out_cache_loc: leading write_lens[i] get physical slots,
+    # trailing ACTIVE/DUMMY tokens get -1 (Zero-Write sentinel).
+    slot_dtype = write_slots.dtype if write_slots is not None else torch.int64
+    if total_write_tokens == 0:
+        out_cache_loc = torch.full(
+            (batch.extend_num_tokens,), -1, dtype=slot_dtype, device=device
+        )
+        batch.dllm_skip_all_kv_write = True
+        batch.dllm_has_negative_write_loc = True
+    elif total_write_tokens == batch.extend_num_tokens:
+        assert write_slots is not None
+        out_cache_loc = write_slots
+        batch.dllm_skip_all_kv_write = False
+        batch.dllm_has_negative_write_loc = False
+    else:
+        assert write_slots is not None
+        out_cache_loc = torch.full(
+            (batch.extend_num_tokens,), -1, dtype=slot_dtype, device=device
+        )
+        out_ptr = 0
+        w_ptr = 0
+        for ext_len, w_len in zip(batch.extend_lens, write_lens):
+            if w_len > 0:
+                out_cache_loc[out_ptr : out_ptr + w_len] = write_slots[
+                    w_ptr : w_ptr + w_len
+                ]
+                w_ptr += w_len
+            out_ptr += ext_len
+        batch.dllm_skip_all_kv_write = False
+        batch.dllm_has_negative_write_loc = True
+
+    for req, committed_len in zip(batch.reqs, committed_seq_lens_cpu.tolist()):
+        req.kv.set_row_len(max(req.kv.kv_allocated_len, committed_len))
+        batch.tree_cache.maybe_hand_to_session(req)
+
+    return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu
 
 
 def alloc_paged_token_slots_decode(

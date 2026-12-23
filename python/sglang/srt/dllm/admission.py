@@ -12,7 +12,12 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
     PrefillOutcome,
 )
-from sglang.srt.mem_cache.allocation import dllm_reusable_kv_len, reuses_block_kv
+from sglang.srt.mem_cache.allocation import (
+    dllm_buffer_write_len,
+    dllm_reusable_kv_len,
+    dllm_zero_write_kv_supported,
+    reuses_block_kv,
+)
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -124,7 +129,20 @@ class DllmAdmission:
             and step.width > self._width
         )
         reused_len = dllm_reusable_kv_len(req, step.width) if not context else 0
-        fresh_need = max(0, step.width - reused_len)
+        zero_write_active = (
+            not context
+            and not step.is_prefill
+            and self._config.block_buffer_enabled
+            and getattr(req, "dllm_block_buffer", None) is not None
+            and dllm_zero_write_kv_supported()
+        )
+        if zero_write_active:
+            write_need = dllm_buffer_write_len(
+                req, step.width, is_pure_prefill=False
+            )
+            fresh_need = max(0, write_need - reused_len)
+        else:
+            fresh_need = max(0, step.width - reused_len)
         minimum = 1 if context else (self._width if multi_block_prefill else step.width)
         if self.adder.rem_block_tokens < minimum:
             return AddReqResult.NO_TOKEN
@@ -134,7 +152,7 @@ class DllmAdmission:
         elif (
             not context
             and not step.is_prefill
-            and reused_len > 0
+            and (reused_len > 0 or zero_write_active)
             and fresh_need > 0
         ):
             limit = (
@@ -169,8 +187,8 @@ class DllmAdmission:
             else 0
         )
         kv_extend_len = (
-            max(0, extend - reused_len)
-            if (not reuses_kv and reused_len > 0)
+            fresh_need
+            if (not reuses_kv and (reused_len > 0 or zero_write_active))
             else None
         )
         self.adder.commit_staged_block(

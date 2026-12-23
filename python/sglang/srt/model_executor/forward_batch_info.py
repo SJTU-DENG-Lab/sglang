@@ -727,10 +727,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dllm_prompt_mask: Optional[torch.Tensor] = None
     # Block-buffer dLLM path: explicit block-causal mask over prefix + query blocks.
     dllm_block_causal: bool = False
+    dllm_block_size: int = 0
     dllm_block_causal_mask: Optional[torch.Tensor] = None
+    dllm_valid_extend_lens: Optional[torch.Tensor] = None
     dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
     dllm_active_blocks: Optional[List[tuple[int, ...]]] = None
     dllm_is_pure_prefill: bool = False
+    dllm_skip_all_kv_write: bool = False
+    dllm_has_negative_write_loc: bool = False
 
     # For extend
     extend_num_tokens: Optional[int] = None
@@ -1237,6 +1241,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 else None
             ),
             dllm_is_pure_prefill=bool(getattr(batch, "dllm_is_pure_prefill", False)),
+            dllm_skip_all_kv_write=bool(
+                getattr(batch, "dllm_skip_all_kv_write", False)
+            ),
+            dllm_has_negative_write_loc=bool(
+                getattr(batch, "dllm_has_negative_write_loc", False)
+            ),
             input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
             mm_inputs=batch.multimodal_inputs,
@@ -1447,20 +1457,40 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     )
                     and ret.forward_mode.is_dllm_extend()
                 ):
-                    from sglang.srt.dllm.block_causal import (
-                        batch_block_causal_custom_mask,
-                    )
-
-                    block_mask = batch_block_causal_custom_mask(
-                        batch.dllm_config.block_size,
-                        extend_prefix_lens,
-                        extend_seq_lens,
-                        dummy_blocks_per_req=batch.dllm_dummy_blocks,
-                    )
                     ret.dllm_block_causal = True
-                    ret.dllm_block_causal_mask = torch.tensor(
-                        block_mask, dtype=torch.uint8, device=device
+                    ret.dllm_block_size = int(batch.dllm_config.block_size)
+                    valid_lens = getattr(batch, "dllm_valid_extend_lens", None)
+                    if valid_lens is not None:
+                        ret.dllm_valid_extend_lens = torch.tensor(
+                            valid_lens, dtype=torch.int32, device=device
+                        )
+                    # Native Triton block-causal kernel computes the block mask
+                    # on-the-fly in registers and skips DUMMY tiles via
+                    # valid_extend_lens — avoid O(N^2) CPU custom_mask overhead!
+                    # Only materialize custom_mask for FlashInfer or non-trailing
+                    # dummy patterns.
+                    has_non_trailing_dummy = (
+                        batch.dllm_dummy_blocks is not None
+                        and any(batch.dllm_dummy_blocks)
+                        and valid_lens is None
                     )
+                    if (
+                        model_runner.prefill_attention_backend_str != "triton"
+                        or has_non_trailing_dummy
+                    ):
+                        from sglang.srt.dllm.block_causal import (
+                            batch_block_causal_custom_mask,
+                        )
+
+                        block_mask = batch_block_causal_custom_mask(
+                            batch.dllm_config.block_size,
+                            extend_prefix_lens,
+                            extend_seq_lens,
+                            dummy_blocks_per_req=batch.dllm_dummy_blocks,
+                        )
+                        ret.dllm_block_causal_mask = torch.tensor(
+                            block_mask, dtype=torch.uint8, device=device
+                        )
             else:
                 # gpu_only: device tensors handed in directly; leave *_cpu unset.
                 assert isinstance(extend_seq_lens, torch.Tensor)

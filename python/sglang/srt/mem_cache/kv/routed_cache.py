@@ -179,13 +179,21 @@ class RoutedKVCache(KVCache):
         k_scale: float = 1.0,
         v_scale: float = 1.0,
         dcp_kv_mask: Optional[torch.Tensor] = None,
+        skip_negative_loc: bool = False,
     ):
         """Write ids arrive physical, in the routed sub-pool's id space: the
         owner's in ``full_loc`` (else ``loc``), a window sub-pool's at its own
         entry of ``window_locs``, all bound once per forward by the attention
         backend."""
         self.layer_router.layer(layer.layer_id).store(
-            layer, loc_info, cache_k, cache_v, k_scale, v_scale, dcp_kv_mask=dcp_kv_mask
+            layer,
+            loc_info,
+            cache_k,
+            cache_v,
+            k_scale,
+            v_scale,
+            dcp_kv_mask=dcp_kv_mask,
+            skip_negative_loc=skip_negative_loc,
         )
 
     def set_mla_kv_buffer(

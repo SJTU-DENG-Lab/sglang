@@ -2455,6 +2455,16 @@ def _dllm_attention_backend(view: Any) -> dict:
                 "Attention backend is overridden to 'ascend' when running on NPU for diffusion LLM inference."
             )
             return {"attention_backend": "ascend"}
+    elif (
+        getattr(view, "dllm_block_buffer_size", None)
+        or getattr(view, "dllm_block_causal_attn", False)
+        or getattr(view, "dllm_scheduler", "legacy") in ("block_buffer", "pp")
+    ):
+        if view.attention_backend is None:
+            logger.info(
+                "Attention backend defaulted to 'triton' for native dLLM block-causal / Block Buffer inference"
+            )
+            return {"attention_backend": "triton"}
     elif view.cuda_graph_config.decode.backend != Backend.DISABLED:
         if view.attention_backend != "flashinfer":
             logger.warning(

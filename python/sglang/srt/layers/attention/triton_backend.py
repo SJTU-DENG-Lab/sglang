@@ -184,6 +184,12 @@ class ForwardMetadata:
     # Per-sequence block-bidirectional (state end, question end) int32 pairs,
     # (-1, -1) = causal; extend only
     block_boundaries: Optional[torch.Tensor] = None
+    # Native dLLM block-causal + Zero-Write Active KV metadata
+    dllm_block_causal: bool = False
+    dllm_block_size: int = 0
+    dllm_valid_extend_lens: Optional[torch.Tensor] = None
+    dllm_skip_all_kv_write: bool = False
+    dllm_has_negative_write_loc: bool = False
 
     @property
     def swa_out_cache_loc(self) -> Optional[torch.Tensor]:
@@ -1365,6 +1371,22 @@ class TritonAttnBackend(AttentionBackend):
                 forward_batch.bidir_blocks, dtype=torch.int32, device=self.device
             )
 
+        dllm_block_causal = bool(getattr(forward_batch, "dllm_block_causal", False))
+        dllm_block_size = int(getattr(forward_batch, "dllm_block_size", 0) or 0)
+        if dllm_block_causal and dllm_block_size <= 0 and self.dllm_block_size:
+            dllm_block_size = int(self.dllm_block_size)
+        dllm_valid_extend_lens = (
+            getattr(forward_batch, "dllm_valid_extend_lens", None)
+            if dllm_block_causal
+            else None
+        )
+        dllm_skip_all_kv_write = bool(
+            getattr(forward_batch, "dllm_skip_all_kv_write", False)
+        )
+        dllm_has_negative_write_loc = bool(
+            getattr(forward_batch, "dllm_has_negative_write_loc", False)
+        )
+
         self.forward_metadata = ForwardMetadata(
             attn_logits,
             attn_lse,
@@ -1383,6 +1405,11 @@ class TritonAttnBackend(AttentionBackend):
             lean_locks=lean_locks,
             uneven_batch=uneven_batch,
             block_boundaries=block_boundaries,
+            dllm_block_causal=dllm_block_causal,
+            dllm_block_size=dllm_block_size,
+            dllm_valid_extend_lens=dllm_valid_extend_lens,
+            dllm_skip_all_kv_write=dllm_skip_all_kv_write,
+            dllm_has_negative_write_loc=dllm_has_negative_write_loc,
         )
 
     def init_cuda_graph_state(
@@ -1881,6 +1908,8 @@ class TritonAttnBackend(AttentionBackend):
         else:
             loc = loc_info
             kwargs = {}
+        if self.forward_metadata.dllm_has_negative_write_loc:
+            kwargs["skip_negative_loc"] = True
         if k_scale is None and v_scale is None:
             self.kv_layers.layer(layer.layer_id).store(layer, loc, k, v, **kwargs)
         else:
@@ -1997,8 +2026,9 @@ class TritonAttnBackend(AttentionBackend):
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:
-            # Save KV cache first (must do this before unified kernel)
-            if save_kv_cache:
+            # Save KV cache first (must do this before unified kernel).
+            # Zero-Write Active KV: skip completely on pure-active dLLM steps.
+            if save_kv_cache and not self.forward_metadata.dllm_skip_all_kv_write:
                 loc_info = KVWriteLoc.for_batch(
                     forward_batch,
                     window_locs=self._window_write_locs(),
@@ -2337,6 +2367,13 @@ class TritonAttnBackend(AttentionBackend):
             return self.dllm_attention.forward_extend(layer, *args, **kwargs)
         if self.forward_metadata.block_boundaries is not None:
             kwargs["block_boundaries"] = self.forward_metadata.block_boundaries
+        if self.forward_metadata.dllm_block_causal:
+            kwargs["is_block_causal"] = True
+            kwargs["dllm_block_size"] = self.forward_metadata.dllm_block_size
+            if self.forward_metadata.dllm_valid_extend_lens is not None:
+                kwargs["valid_extend_lens"] = (
+                    self.forward_metadata.dllm_valid_extend_lens
+                )
         return self.extend_attention_fwd(*args, **kwargs)
 
     def _dense_one_shot_kv_indptr_for(self, forward_batch: ForwardBatch):
