@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import unittest
+
+try:
+    import torch
+except Exception:  # pragma: no cover - torch is optional for the pure tests
+    torch = None
 
 from sglang.srt.dllm.block_causal import (
     batch_block_causal_custom_mask,
@@ -82,6 +88,41 @@ class TestBlockCausalMask(unittest.TestCase):
         m0 = block_causal_mask(2, 0, 2)
         m1 = block_causal_mask(2, 1, 4, dummy_blocks=[1])
         self.assertEqual(batch, flatten_custom_mask([m0, m1]))
+
+
+@unittest.skipIf(torch is None, "torch is required for the reference attention test")
+class TestBlockCausalAttentionReference(unittest.TestCase):
+    def _attention(self, q, k, v, mask):
+        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(q.shape[-1])
+        fill = torch.full_like(scores, float("-inf"))
+        scores = torch.where(mask, scores, fill)
+        return torch.matmul(torch.softmax(scores, dim=-1), v)
+
+    def test_matches_manual_block_causal_attention(self):
+        torch.manual_seed(0)
+        block_size, prefix_len, query_len = 2, 2, 4
+        dim = 3
+        k = torch.randn(prefix_len + query_len, dim)
+        v = torch.randn(prefix_len + query_len, dim)
+        q = torch.randn(query_len, dim)
+        mask = torch.tensor(
+            block_causal_mask(block_size, prefix_len, query_len), dtype=torch.bool
+        )
+        got = self._attention(q, k, v, mask)
+
+        # Explicitly compute each query row from its manual visible key indices.
+        expected = []
+        for qi in range(query_len):
+            q_block = qi // block_size
+            visible = list(range(prefix_len))
+            for kb in range(q_block + 1):
+                visible.extend(
+                    range(prefix_len + kb * block_size, prefix_len + (kb + 1) * block_size)
+                )
+            scores = (q[qi] @ k[visible].T) / math.sqrt(dim)
+            probs = torch.softmax(scores, dim=-1)
+            expected.append(probs @ v[visible])
+        torch.testing.assert_close(got, torch.stack(expected))
 
 
 if __name__ == "__main__":
