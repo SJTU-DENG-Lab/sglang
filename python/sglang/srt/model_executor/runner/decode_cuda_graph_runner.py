@@ -973,7 +973,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # no dummy-block mask, no TO_CACHE KV/SSM commit). All other steps fall back
         # cleanly to eager execution.
         if self.is_dllm and self.dllm_config.block_causal_attn_enabled:
-            if getattr(self.model_runner, "is_hybrid", False):
+            if getattr(self.model_runner, "is_hybrid", False) or getattr(
+                self.model_runner, "is_hybrid_ssm", False
+            ):
                 return False
             if getattr(forward_batch, "dllm_is_pure_prefill", False):
                 return False

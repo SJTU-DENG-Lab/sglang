@@ -513,7 +513,25 @@ class SchedulerDllmMixin:
                 if req not in stream_reqs:
                     stream_reqs.append(req)
             else:
-                if buf.num_active == 0:
+                # For hybrid linear-attention models (e.g. Clover BD-GDN), a
+                # non-block-aligned prompt tail sits inside slot 0 (editable_start > 0)
+                # before its recurrent state is committed to the clean GDN/Conv pool.
+                # Wait for that prompt stub block to commit before speculatively
+                # activating trailing slots so GDN layers see the complete prompt.
+                has_uncommitted_prompt_stub = bool(
+                    (
+                        getattr(self, "is_hybrid_ssm", False)
+                        or getattr(self.model_config, "is_hybrid_ssm", False)
+                    )
+                    and buf.blocks
+                    and buf.blocks[0].editable_start > 0
+                )
+                if has_uncommitted_prompt_stub:
+                    # Wait for slot 0's TO_CACHE commit to write the full prompt
+                    # tail into clean GDN/Conv state before activating slot 1.
+                    if buf.num_active == 0 and not buf.to_cache_block_indices:
+                        buf.activate_next()
+                elif buf.num_active == 0:
                     buf.activate_next()
                 elif buf.num_active < max_active and buf.should_activate_next():
                     buf.activate_next()

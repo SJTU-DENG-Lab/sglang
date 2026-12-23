@@ -2519,14 +2519,43 @@ class SchedulerPPMixin:
                     if cur_batch.is_dllm() and cur_batch.extend_lens is not None:
                         hs = pp_proxy_tensors.tensors.get("hidden_states")
                         expected_toks = sum(int(x) for x in cur_batch.extend_lens)
-                        if isinstance(hs, torch.Tensor) and hs.shape[0] != expected_toks:
-                            raise RuntimeError(
-                                f"PP dLLM cross-stage token mismatch on pp_rank="
-                                f"{get_parallel().pp_rank} mb_id={mb_id}: "
-                                f"proxy hidden_states rows={hs.shape[0]} != "
-                                f"local extend_lens sum={expected_toks} "
-                                f"(rids={[r.rid for r in cur_batch.reqs]})"
+                        if isinstance(hs, torch.Tensor):
+                            # Decode CUDA Graph replays pad raw_bs up to a captured
+                            # bucket (so hs.shape[0] >= expected_toks and is a
+                            # multiple of block_size); reject any underflow or
+                            # non-graph mismatch immediately.
+                            blk = (
+                                int(cur_batch.dllm_config.block_size)
+                                if cur_batch.dllm_config is not None
+                                else 1
                             )
+                            has_cg = (
+                                getattr(
+                                    getattr(self, "tp_worker", None),
+                                    "model_runner",
+                                    None,
+                                )
+                                is not None
+                                and getattr(
+                                    self.tp_worker.model_runner,
+                                    "decode_cuda_graph_runner",
+                                    None,
+                                )
+                                is not None
+                            )
+                            is_cg_padded = (
+                                has_cg
+                                and hs.shape[0] > expected_toks
+                                and (hs.shape[0] % max(1, blk) == 0)
+                            )
+                            if hs.shape[0] != expected_toks and not is_cg_padded:
+                                raise RuntimeError(
+                                    f"PP dLLM cross-stage token mismatch on pp_rank="
+                                    f"{get_parallel().pp_rank} mb_id={mb_id}: "
+                                    f"proxy hidden_states rows={hs.shape[0]} != "
+                                    f"local extend_lens sum={expected_toks} "
+                                    f"(rids={[r.rid for r in cur_batch.reqs]})"
+                                )
                     # Prevent allocator reuse of received tensors while the forward
                     # stream is still consuming them.
                     for tensor in pp_proxy_tensors.tensors.values():
