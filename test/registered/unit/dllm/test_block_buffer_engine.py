@@ -88,6 +88,29 @@ class TestBlockBufferEngine(unittest.TestCase):
         self.assertEqual(plan.prefill_blocks, 2)
         self.assertEqual(plan.decode_blocks["a"], 0)
 
+    def test_two_phase_commit_completes_across_rounds(self):
+        scheduler = BlockBufferScheduler()
+        engine = BlockBufferEngine(
+            scheduler,
+            block_size=2,
+            buffer_size=2,
+            mask_id=3,
+        )
+        session = engine.submit("a", [0, 1])
+        committed_rounds = []
+        for round_index in range(4):
+            _, committed = engine.step_round(
+                block_budget=1,
+                max_blocks_per_request=1,
+                logits_fn=self._logits_fn(),
+            )
+            if committed.get("a"):
+                committed_rounds.append((round_index, committed["a"]))
+        self.assertTrue(committed_rounds)
+        self.assertEqual(committed_rounds[0][1], [[2, 2]])
+        self.assertGreaterEqual(len(session.finished_tokens), 4)
+        self.assertGreater(session.buffer.prefix_len, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
