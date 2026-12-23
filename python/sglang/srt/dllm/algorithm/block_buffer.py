@@ -73,15 +73,31 @@ class BlockBufferJointThreshold(DllmAlgorithm):
         block_size = self.block_size
         input_ids = forward_batch.input_ids
 
-        if algo_states is None:
-            prompt_masks, finished, post_edit_steps, active_mask = (
-                self._init_buffer_state(forward_batch, batch_size)
-            )
-        else:
+        if isinstance(algo_states, list):
+            if algo_states and all(isinstance(s, dict) for s in algo_states):
+                prompt_masks = torch.cat(
+                    [s["prompt_masks"] for s in algo_states], dim=0
+                )
+                finished = torch.cat([s["finished"] for s in algo_states], dim=0)
+                post_edit_steps = torch.cat(
+                    [s["post_edit_steps"] for s in algo_states], dim=0
+                )
+                active_mask = torch.cat(
+                    [s["active_mask"] for s in algo_states], dim=0
+                )
+            else:
+                prompt_masks, finished, post_edit_steps, active_mask = (
+                    self._init_buffer_state(forward_batch, batch_size)
+                )
+        elif isinstance(algo_states, dict):
             prompt_masks = algo_states["prompt_masks"]
             finished = algo_states["finished"]
             post_edit_steps = algo_states["post_edit_steps"]
             active_mask = algo_states["active_mask"]
+        else:
+            prompt_masks, finished, post_edit_steps, active_mask = (
+                self._init_buffer_state(forward_batch, batch_size)
+            )
 
         block_buffer_joint_threshold_step_torch(
             input_ids=input_ids.view(-1),
@@ -98,12 +114,15 @@ class BlockBufferJointThreshold(DllmAlgorithm):
             penalty_lambda=self.penalty_lambda,
         )
         next_token_ids = input_ids.view(batch_size, self.buffer_size * block_size)
-        new_states = {
-            "prompt_masks": prompt_masks,
-            "finished": finished,
-            "post_edit_steps": post_edit_steps,
-            "active_mask": active_mask,
-        }
+        new_states = [
+            {
+                "prompt_masks": prompt_masks[req_idx * self.buffer_size : (req_idx + 1) * self.buffer_size],
+                "finished": finished[req_idx * self.buffer_size : (req_idx + 1) * self.buffer_size],
+                "post_edit_steps": post_edit_steps[req_idx * self.buffer_size : (req_idx + 1) * self.buffer_size],
+                "active_mask": active_mask[req_idx * self.buffer_size : (req_idx + 1) * self.buffer_size],
+            }
+            for req_idx in range(batch_size)
+        ]
         return out.logits_output, next_token_ids, None, new_states, out.can_run_graph
 
 
