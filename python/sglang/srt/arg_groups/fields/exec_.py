@@ -1403,6 +1403,10 @@ class ExecDllm(msgspec.Struct):
             action=argparse.BooleanOptionalAction,
         ),
     ] = True
+    dllm_block_buffer_size: A[
+        Optional[int],
+        "Number of physical block-buffer slots per request for the dLLM Block Buffer path (disabled when unset or 0).",
+    ] = None
 
 
 class ExecDeterministic(msgspec.Struct):

@@ -18,6 +18,7 @@ class DllmConfig:
         capture_input_preparation: bool = False,
         delete_token_id: int | None = None,
         split_token_id: int | None = None,
+        block_buffer_size: int = 0,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -29,6 +30,11 @@ class DllmConfig:
         self.capture_input_preparation = capture_input_preparation
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
+        self.block_buffer_size = int(block_buffer_size)
+
+    @property
+    def block_buffer_enabled(self) -> bool:
+        return self.block_buffer_size > 0
 
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls
@@ -217,6 +223,18 @@ class DllmConfig:
                 "set it to the checkpoint value."
             )
 
+        block_buffer_size = 0 if cfg.dllm_block_buffer_size is None else int(cfg.dllm_block_buffer_size)
+        if block_buffer_size < 0:
+            raise ValueError(
+                f"dllm_block_buffer_size must be positive, got {block_buffer_size}"
+            )
+        if block_buffer_size > 0:
+            if algorithm_cls.requires_separate_context_encoding:
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} uses separate context encoding, which is "
+                    "not supported with the dLLM Block Buffer path yet"
+                )
+
         return DllmConfig(
             algorithm=cfg.dllm_algorithm,
             algorithm_config=algorithm_config,
@@ -233,4 +251,5 @@ class DllmConfig:
             ),
             delete_token_id=delete_token_id,
             split_token_id=split_token_id,
+            block_buffer_size=block_buffer_size,
         )
