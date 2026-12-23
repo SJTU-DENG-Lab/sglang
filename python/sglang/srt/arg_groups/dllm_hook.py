@@ -61,26 +61,23 @@ def handle_dllm_inference(server_args: Any):
             or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
         ):
             logger.warning(
-                "CUDA graph is disabled for the experimental dLLM Block Buffer path"
+                "CUDA graph is disabled for the experimental dLLM block-causal / Block Buffer path"
             )
-            declare_resolution(
-                server_args,
-                "_handle_dllm_inference",
-                cuda_graph_config=with_phase(
+            disabled_cg = with_phase(
+                with_phase(
                     cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
                 ),
+                Phase.PREFILL,
+                backend=Backend.DISABLED,
             )
             declare_resolution(
                 server_args,
                 "_handle_dllm_inference",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-                ),
+                cuda_graph_config=disabled_cg,
             )
-    if getattr(cfg, "dllm_block_buffer_size", None):
         if not getattr(cfg, "disable_overlap_schedule", True):
             logger.warning(
-                "Overlap scheduling is disabled for the experimental dLLM Block Buffer path"
+                "Overlap scheduling is disabled for the experimental dLLM block-causal / Block Buffer path"
             )
             declare_resolution(
                 server_args,

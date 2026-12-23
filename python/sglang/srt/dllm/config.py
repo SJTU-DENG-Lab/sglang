@@ -106,10 +106,9 @@ class DllmConfig:
         else:
             raise RuntimeError(f"Unknown diffusion LLM: {arch}")
 
+        raw_block_buffer_size = getattr(cfg, "dllm_block_buffer_size", None)
         block_buffer_size = (
-            0
-            if cfg.dllm_block_buffer_size is None
-            else int(cfg.dllm_block_buffer_size)
+            0 if raw_block_buffer_size is None else int(raw_block_buffer_size)
         )
         if block_buffer_size < 0:
             raise ValueError(
