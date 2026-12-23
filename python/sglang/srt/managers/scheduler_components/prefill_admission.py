@@ -192,13 +192,21 @@ class BlockConstraint(msgspec.Struct, frozen=True, kw_only=True):
     output_tokens: int
     width: Optional[int] = None
     end: Optional[int] = None
+    align: Optional[int] = None
+    fallback_width: Optional[int] = None
 
     def length(self, *, prefix_len: int, remaining: int) -> int:
         if self.end is None:
             assert self.width is not None, "An indivisible block needs a width"
             return self.width if remaining >= self.width else 0
+        if prefix_len >= self.end and self.fallback_width is not None:
+            return self.fallback_width if remaining >= self.fallback_width else 0
         length = min(remaining, self.end - prefix_len)
-        return length if self.width is None else min(length, self.width)
+        if self.width is not None:
+            length = min(length, self.width)
+        if self.align is not None:
+            length = (length // self.align) * self.align
+        return length
 
 
 class PrefillAdder:
@@ -1282,9 +1290,10 @@ class PrefillAdder:
             extend_len = block.length(prefix_len=prefix_len, remaining=remaining)
             if extend_len <= 0:
                 return AddReqResult.OTHER
-            if block.end is None and not self.memory_budget.can_fit_block(
-                req, width=extend_len
-            ):
+            if (
+                block.end is None
+                or (prefix_len >= block.end and block.fallback_width is not None)
+            ) and not self.memory_budget.can_fit_block(req, width=extend_len):
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:

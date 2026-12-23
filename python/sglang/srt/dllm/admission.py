@@ -26,7 +26,11 @@ def block_quota(config: DllmConfig, *, input_tokens: int) -> int:
     if config.requires_separate_context_encoding:
         return input_tokens
     slots = 1 if not config.block_buffer_enabled else config.block_buffer_size
-    return config.max_running_requests * config.block_size * slots
+    min_quota = config.max_running_requests * config.block_size * slots
+    if config.block_causal_attn_enabled:
+        aligned_input = (input_tokens // config.block_size) * config.block_size
+        return max(min_quota, aligned_input)
+    return min_quota
 
 
 class DllmAdmission:
@@ -35,8 +39,10 @@ class DllmAdmission:
     def __init__(self, config: DllmConfig, adder: PrefillAdder):
         self.adder = adder
         self.blocked_on_kv = False
+        self._config = config
         self._width = config.block_size
         self._separate = config.requires_separate_context_encoding
+        self._block_causal = config.block_causal_attn_enabled
 
     def _output_span(self, req: Req) -> int:
         remaining = max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
@@ -47,15 +53,27 @@ class DllmAdmission:
     def _incoming_block(self, req: Req) -> BlockConstraint:
         # A host hit can move the prefix under the adder's temporary pin.
         # Synthetic masks cover output positions already priced in the span.
-        width, end = self._width, None
+        width, end, align, fallback_width = self._width, None, None, None
         if self._separate:
             if req.is_dllm_prefill():
                 width, end = None, req.dllm_block_offset
             else:
                 end = len(req.full_untruncated_fill_ids)
+        elif self._block_causal and req.is_dllm_prefill():
+            full_prefill_end = (req.seqlen // self._width) * self._width
+            if full_prefill_end > 0:
+                width = None
+                end = full_prefill_end
+                align = self._width
+                # Avoid mixing a cache-hit decode request into a multi-block
+                # pure-prefill batch; defer it to the next pass when batch is non-empty.
+                if not self.adder.can_run_list:
+                    fallback_width = self._width
         return BlockConstraint(
             width=width,
             end=end,
+            align=align,
+            fallback_width=fallback_width,
             input_tokens=req.seqlen,
             output_tokens=self._output_span(req),
         )
@@ -90,7 +108,13 @@ class DllmAdmission:
         memory.prepare_block_for_pricing(req)
         step = req.next_dllm_step()
         context = step.mode == ForwardMode.EXTEND
-        minimum = 1 if context else step.width
+        multi_block_prefill = (
+            not context
+            and self._block_causal
+            and step.is_prefill
+            and step.width > self._width
+        )
+        minimum = 1 if context else (self._width if multi_block_prefill else step.width)
         if self.adder.rem_block_tokens < minimum:
             return AddReqResult.NO_TOKEN
         limit = step.width if reuses_kv else self._fresh_limit(req, step)
@@ -103,7 +127,7 @@ class DllmAdmission:
         length = len(req.full_untruncated_fill_ids) - req.prefix_len
         if req.dllm_incomplete_ids:
             length = len(req.dllm_incomplete_ids)
-        elif context:
+        elif context or multi_block_prefill:
             length = min(length, step.width)
         extend = min(length, limit)
         # Reserve only positions beyond this block. An unfinished context
@@ -125,6 +149,15 @@ class DllmAdmission:
         remaining = self.adder.rem_block_tokens
         if step.mode == ForwardMode.EXTEND:
             return memory.max_extend_tokens(req, limit=remaining)
+        if (
+            not self._separate
+            and self._block_causal
+            and step.is_prefill
+            and step.width > self._width
+        ):
+            cap = min(step.width, remaining)
+            max_fit = memory.max_extend_tokens(req, limit=cap)
+            return (max_fit // self._width) * self._width
         if remaining < step.width or not memory.can_fit_block(
             req, width=step.width, check_current=self._separate
         ):

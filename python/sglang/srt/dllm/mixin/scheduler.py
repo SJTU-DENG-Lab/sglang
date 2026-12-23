@@ -118,6 +118,18 @@ class SchedulerDllmMixin:
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
+        if getattr(batch, "dllm_is_pure_prefill", False):
+            for req in batch.reqs:
+                req.dllm_incomplete_ids = array("q")
+                req.dllm_algo_state = None
+            self.metrics_reporter.report_prefill_stats(
+                batch=batch,
+                prefill_stats=batch.prefill_stats,
+                can_run_cuda_graph=result.can_run_cuda_graph,
+                dp_cooperation_info=batch.dp_cooperation_info,
+            )
+            return
+
         if (
             self.dllm_config.requires_separate_context_encoding
             and not batch.forward_mode.is_dllm_extend()

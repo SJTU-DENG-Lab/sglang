@@ -582,6 +582,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     dllm_config: Optional[DllmConfig] = None
     # Optional per-request DUMMY block indices for the dLLM Block Buffer path.
     dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
+    # True when every request in this DLLM_EXTEND batch only encodes committed prompt/output tokens.
+    dllm_is_pure_prefill: bool = False
 
     # === Host metadata crossing to ForwardBatch (CPU lists / mirrors) ===
     seq_lens_cpu: torch.Tensor = None  # shape: [b], int64
@@ -908,11 +910,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
         if self.is_dllm() and getattr(
+            self.dllm_config, "block_causal_attn_enabled", False
+        ):
+            self.dllm_is_pure_prefill = bool(reqs) and all(
+                req.extend_end <= req.seqlen for req in reqs
+            )
+        if self.is_dllm() and getattr(
             self.dllm_config, "block_buffer_enabled", False
         ):
             self.dllm_dummy_blocks = [
                 tuple(getattr(req.dllm_block_buffer, "dummy_block_indices", ()))
-                if getattr(req, "dllm_block_buffer", None) is not None
+                if (
+                    not self.dllm_is_pure_prefill
+                    and getattr(req, "dllm_block_buffer", None) is not None
+                )
                 else ()
                 for req in reqs
             ]

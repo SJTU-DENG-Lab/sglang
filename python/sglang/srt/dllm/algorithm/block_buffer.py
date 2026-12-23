@@ -66,6 +66,14 @@ class BlockBufferJointThreshold(DllmAlgorithm):
         forward_batch: ForwardBatch,
         algo_states=None,
     ):
+        if getattr(forward_batch, "dllm_is_pure_prefill", False):
+            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+            accept_lens = (
+                [int(x) for x in forward_batch.extend_seq_lens_cpu]
+                if self.fdfo and forward_batch.extend_seq_lens_cpu is not None
+                else None
+            )
+            return out.logits_output, [], accept_lens, None, out.can_run_graph
         out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
         full_logits = out.logits_output.full_logits
         batch_size = forward_batch.batch_size

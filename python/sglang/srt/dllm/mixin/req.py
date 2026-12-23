@@ -155,7 +155,10 @@ class ReqDllmMixin:
             self.dllm_block_offset = (
                 0
                 if not self.dllm_initialized
-                else self.dllm_block_offset + self.dllm_config.block_size
+                else max(
+                    self.prefix_len,
+                    self.dllm_block_offset + self.dllm_config.block_size,
+                )
             )
             self.full_untruncated_fill_ids = (
                 self.origin_input_ids

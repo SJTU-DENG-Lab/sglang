@@ -61,13 +61,27 @@ class DllmStep(msgspec.Struct, frozen=True, kw_only=True):
     def width(self) -> int:
         return self.end - self.start
 
+    def num_blocks(self, block_size: int) -> int:
+        return (self.width + block_size - 1) // block_size
+
     @classmethod
     def at_prefix(
         cls, config: DllmConfig, *, start: int, committed_end: int, context_end: int
     ) -> DllmStep:
         separate = config.requires_separate_context_encoding
         causal = separate and start < context_end
-        end = context_end if causal else start + config.block_size
+        if causal:
+            end = context_end
+        elif (
+            not separate
+            and config.block_causal_attn_enabled
+            and start + config.block_size <= committed_end
+        ):
+            # Multi-block block-causal prefill: cover all complete committed blocks
+            # up to the last block boundary <= committed_end.
+            end = (committed_end // config.block_size) * config.block_size
+        else:
+            end = start + config.block_size
         # A mixed step can replay a full block of committed output in DLLM_EXTEND.
         return cls(
             start=start,

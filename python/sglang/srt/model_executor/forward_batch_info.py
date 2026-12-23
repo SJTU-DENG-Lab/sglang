@@ -729,6 +729,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dllm_block_causal: bool = False
     dllm_block_causal_mask: Optional[torch.Tensor] = None
     dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
+    dllm_is_pure_prefill: bool = False
 
     # For extend
     extend_num_tokens: Optional[int] = None
@@ -1229,6 +1230,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if batch.dllm_dummy_blocks is not None
                 else None
             ),
+            dllm_is_pure_prefill=bool(getattr(batch, "dllm_is_pure_prefill", False)),
             input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
             mm_inputs=batch.multimodal_inputs,
@@ -1316,7 +1318,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
             block_size = batch.dllm_config.block_size
             positions_dtype = torch.int64 if is_hip() or _is_npu else torch.int32
-            if getattr(batch.dllm_config, "block_buffer_enabled", False):
+            if getattr(batch.dllm_config, "block_causal_attn_enabled", False):
                 positions = [
                     pos
                     for prefix_len, query_len in zip(
@@ -1326,8 +1328,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ]
                 if any(req.dllm_has_literal_mask for req in batch.reqs):
                     prompt_mask = [
-                        pos
-                        < len(req.origin_input_ids) + len(req.output_ids)
+                        pos < len(req.origin_input_ids) + len(req.output_ids)
                         for req, prefix_len, query_len in zip(
                             batch.reqs, batch.prefix_lens, batch.extend_lens
                         )
@@ -1335,7 +1336,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ]
                     ret.dllm_prompt_mask = torch.tensor(
                         prompt_mask, dtype=torch.bool, device=device
-                    )
+                    ).view(-1, block_size)
                 ret.positions = torch.tensor(
                     positions, dtype=positions_dtype, device=device
                 )

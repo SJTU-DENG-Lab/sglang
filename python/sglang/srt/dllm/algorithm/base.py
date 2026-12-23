@@ -114,6 +114,14 @@ class DllmAlgorithm:
         forward_batch: ForwardBatch,
         algo_states: Optional[List[Any]] = None,
     ) -> DllmRunOutput:
+        if getattr(forward_batch, "dllm_is_pure_prefill", False):
+            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+            accept_lens = (
+                [int(x) for x in forward_batch.extend_seq_lens_cpu]
+                if self.fdfo and forward_batch.extend_seq_lens_cpu is not None
+                else None
+            )
+            return out.logits_output, [], accept_lens, None, out.can_run_graph
         if self.fdfo:
             return self._run_fdfo(model_runner, forward_batch, algo_states)
         return self._run_sync(model_runner, forward_batch)
