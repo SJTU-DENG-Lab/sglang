@@ -968,6 +968,36 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if forward_batch.replace_embeds is not None:
             return False
 
+        # Fixed-shape Block Buffer / block-causal CUDA Graph eligibility:
+        # replay only uniform-width pure zero-write ACTIVE decode steps (no prefill,
+        # no dummy-block mask, no TO_CACHE KV/SSM commit). All other steps fall back
+        # cleanly to eager execution.
+        if self.is_dllm and self.dllm_config.block_causal_attn_enabled:
+            if getattr(self.model_runner, "is_hybrid", False):
+                return False
+            if getattr(forward_batch, "dllm_is_pure_prefill", False):
+                return False
+            if getattr(forward_batch, "dllm_block_causal_mask", None) is not None:
+                return False
+            if getattr(forward_batch, "dllm_valid_extend_lens", None) is not None:
+                return False
+            if (
+                self.dllm_config.block_buffer_enabled
+                and not getattr(forward_batch, "dllm_skip_all_kv_write", False)
+            ):
+                return False
+            if (
+                forward_batch.input_ids is None
+                or forward_batch.input_ids.numel()
+                != forward_batch.batch_size * self.captured_req_width
+            ):
+                return False
+            ext_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+            if ext_cpu is not None and any(
+                int(x) != self.captured_req_width for x in ext_cpu
+            ):
+                return False
+
         ragged_layout = (
             forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
         )

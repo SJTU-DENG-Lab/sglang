@@ -1135,7 +1135,11 @@ class ModelRunner:
                 num_draft_tokens=num_draft_tokens,
             )
         dllm_config = DllmConfig.from_server_args(self.server_args)
-        return dllm_config.block_size if dllm_config is not None else 1
+        if dllm_config is None:
+            return 1
+        if dllm_config.block_buffer_enabled:
+            return dllm_config.block_size * max(1, dllm_config.block_buffer_size)
+        return dllm_config.block_size
 
     def decode_graph_gather_requirements(self) -> tuple[bool, bool]:
         """MLP and attention gathers required by this runner's decode graphs."""

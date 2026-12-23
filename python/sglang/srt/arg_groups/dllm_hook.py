@@ -33,24 +33,36 @@ def handle_dllm_inference(server_args: Any):
     )
 
     if is_block_causal_or_buffer:
-        if (
-            cfg.cuda_graph_config.decode.backend != Backend.DISABLED
-            or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
-        ):
+        updated_cg = cfg.cuda_graph_config
+        cg_changed = False
+        if updated_cg.prefill.backend != Backend.DISABLED:
             logger.warning(
-                "CUDA graph is disabled for the experimental dLLM block-causal / Block Buffer path"
+                "Prefill CUDA graph is disabled for the experimental dLLM block-causal / Block Buffer path "
+                "(fixed-shape decode block CUDA graphs remain enabled unless --disable-cuda-graph is set)"
             )
-            disabled_cg = with_phase(
-                with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
-                ),
-                Phase.PREFILL,
-                backend=Backend.DISABLED,
+            updated_cg = with_phase(
+                updated_cg, Phase.PREFILL, backend=Backend.DISABLED
             )
+            cg_changed = True
+        if updated_cg.decode.backend != Backend.DISABLED:
+            # Each block-buffer decode request carries R*B tokens (e.g. 128), so
+            # full-vocab lm_head logits during graph capture scale with bs * R * B.
+            # Cap BOTH decode.max_bs AND decode.bs (get_batch_sizes_to_capture
+            # reads decode.bs directly) to avoid OOM at bs=256.
+            cur_max_bs = updated_cg.decode.max_bs
+            cap_bs = max(16, int(getattr(cfg, "pp_size", 1) or 1) * 4)
+            cur_bs = list(updated_cg.decode.bs or [1, 2, 4, 8, 16])
+            capped_bs = [b for b in cur_bs if b <= cap_bs] or [cap_bs]
+            if cur_max_bs is None or cur_max_bs > cap_bs or cur_bs != capped_bs:
+                updated_cg = with_phase(
+                    updated_cg, Phase.DECODE, max_bs=cap_bs, bs=capped_bs
+                )
+                cg_changed = True
+        if cg_changed:
             declare_resolution(
                 server_args,
                 "_handle_dllm_inference",
-                cuda_graph_config=disabled_cg,
+                cuda_graph_config=updated_cg,
             )
         if not getattr(cfg, "disable_overlap_schedule", True):
             logger.warning(

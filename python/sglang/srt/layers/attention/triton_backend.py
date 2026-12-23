@@ -293,11 +293,27 @@ class TritonAttnBackend(AttentionBackend):
         self.page_size = getattr(model_runner, "page_size", 1) or 1
         self.runner_ids = model_runner.runner_ids
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
-        self.dllm_block_size = (
+        self.dllm_req_width = (
             model_runner.decode_num_tokens_per_req()
             if get_exec().dllm.dllm_algorithm is not None
             else None
         )
+        self.dllm_block_size = self.dllm_req_width
+        self.dllm_block_causal_graph = False
+        self.dllm_zero_write_graph = False
+        if get_exec().dllm.dllm_algorithm is not None:
+            from sglang.srt.dllm.config import DllmConfig
+            from sglang.srt.mem_cache.allocation import dllm_zero_write_kv_supported
+
+            _dllm_cfg = DllmConfig.from_server_args(model_runner.server_args)
+            if _dllm_cfg is not None:
+                self.dllm_block_size = _dllm_cfg.block_size
+                self.dllm_block_causal_graph = bool(
+                    _dllm_cfg.block_causal_attn_enabled
+                )
+                self.dllm_zero_write_graph = bool(
+                    _dllm_cfg.block_buffer_enabled and dllm_zero_write_kv_supported()
+                )
         self.target_verify_num_tokens_per_req = model_runner.decode_num_tokens_per_req()
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.topk = get_spec().speculative_eagle_topk or 0
@@ -951,12 +967,12 @@ class TritonAttnBackend(AttentionBackend):
     ):
         # The current canvas is passed as dense K/V to extend attention. The
         # paged read stream must contain only the already encoded context.
-        block_size = self.dllm_block_size
-        prefix_lens = (seq_lens[:bs] - block_size).clamp_min(0)
+        req_width = self.dllm_req_width or self.dllm_block_size
+        prefix_lens = (seq_lens[:bs] - req_width).clamp_min(0)
         self.qo_indptr[: bs + 1] = torch.arange(
             0,
-            (bs + 1) * block_size,
-            block_size,
+            (bs + 1) * req_width,
+            req_width,
             dtype=torch.int32,
             device=self.device,
         )
@@ -1612,7 +1628,7 @@ class TritonAttnBackend(AttentionBackend):
             return ForwardMetadata(
                 attn_logits=None,
                 attn_lse=None,
-                max_extend_len=self.dllm_block_size,
+                max_extend_len=self.dllm_req_width or self.dllm_block_size,
                 num_kv_splits=None,
                 kv_indptr=self.kv_indptr[: bs + 1],
                 kv_indices=self.cuda_graph_kv_indices,
@@ -1622,6 +1638,10 @@ class TritonAttnBackend(AttentionBackend):
                 windows=self._graph_window_rails(
                     bs, out_cache_locs, with_offsets=False
                 ),
+                dllm_block_causal=self.dllm_block_causal_graph,
+                dllm_block_size=int(self.dllm_block_size or 0),
+                dllm_skip_all_kv_write=self.dllm_zero_write_graph,
+                dllm_max_prefix_len=0,
             )
         elif forward_mode.is_draft_extend_v2():
             return ForwardMetadata(

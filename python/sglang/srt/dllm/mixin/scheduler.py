@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Set
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.chunk_policy import PrefillChunkPolicy, allocate_block_chunks
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.pp_cost_scheduler import OnlineCostAwareScheduler
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -60,6 +61,7 @@ class SchedulerDllmMixin:
             abort=self._abort_dllm_req,
         )
         self._dllm_prefill_chunk_policy: Optional[PrefillChunkPolicy] = None
+        self._dllm_cost_scheduler: Optional[OnlineCostAwareScheduler] = None
         self._dllm_last_step_start_s: Optional[float] = None
         self._dllm_last_step_ms: Optional[float] = None
         if self.dllm_config is not None and self.dllm_config.is_pp_scheduler:
@@ -68,6 +70,13 @@ class SchedulerDllmMixin:
                 min_blocks=int(algo_cfg.get("pp_prefill_min_blocks", 1)),
                 max_blocks=int(algo_cfg.get("pp_prefill_max_blocks", 16)),
                 initial_blocks=int(algo_cfg.get("pp_prefill_initial_blocks", 4)),
+            )
+            self._dllm_cost_scheduler = OnlineCostAwareScheduler(
+                pp_size=max(1, int(getattr(self.server_args, "pp_size", 1) or 1)),
+                block_size=self.dllm_config.block_size,
+                target_step_ms=float(algo_cfg.get("pp_target_step_ms", 25.0)),
+                min_prefill_blocks=int(algo_cfg.get("pp_prefill_min_blocks", 1)),
+                max_prefill_blocks=int(algo_cfg.get("pp_prefill_max_blocks", 16)),
             )
 
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
@@ -147,6 +156,15 @@ class SchedulerDllmMixin:
             last_start = getattr(self, "_dllm_last_step_start_s", None)
             if last_start is not None:
                 self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
+                cost_sched = getattr(self, "_dllm_cost_scheduler", None)
+                if cost_sched is not None and get_parallel().pp_size == 1:
+                    blk = self.dllm_config.block_size
+                    p_blks = sum(int(x) // blk for x in (batch.extend_lens or ()))
+                    cost_sched.observe(
+                        prefill_blocks=p_blks,
+                        decode_blocks=0,
+                        observed_ms=self._dllm_last_step_ms,
+                    )
             for req in batch.reqs:
                 req.dllm_incomplete_ids = array("q")
                 req.dllm_algo_state = None
@@ -268,6 +286,15 @@ class SchedulerDllmMixin:
         last_start = getattr(self, "_dllm_last_step_start_s", None)
         if last_start is not None:
             self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
+            cost_sched = getattr(self, "_dllm_cost_scheduler", None)
+            if cost_sched is not None and get_parallel().pp_size == 1:
+                blk = self.dllm_config.block_size
+                d_blks = sum(int(x) // blk for x in (batch.extend_lens or ()))
+                cost_sched.observe(
+                    prefill_blocks=0,
+                    decode_blocks=d_blks,
+                    observed_ms=self._dllm_last_step_ms,
+                )
 
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
@@ -503,6 +530,15 @@ class SchedulerDllmMixin:
         last_start = getattr(self, "_dllm_last_step_start_s", None)
         if last_start is not None:
             self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
+            cost_sched = getattr(self, "_dllm_cost_scheduler", None)
+            if cost_sched is not None and get_parallel().pp_size == 1:
+                blk = self.dllm_config.block_size
+                d_blks = sum(int(x) // blk for x in (batch.extend_lens or ()))
+                cost_sched.observe(
+                    prefill_blocks=0,
+                    decode_blocks=d_blks,
+                    observed_ms=self._dllm_last_step_ms,
+                )
 
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
