@@ -124,6 +124,24 @@ class TestBlockBufferTransitions(unittest.TestCase):
         activated = buf.try_activate_next()
         self.assertEqual(activated.block_id, buf.blocks[1].block_id)
 
+    def test_build_query_and_attention_mask(self):
+        buf = DllmBlockBuffer.from_prompt(block_size=2, buffer_size=2, prompt_len=2)
+        buf.activate_next()
+        ids, positions = buf.build_query(
+            {0: [5, 6]},
+            dummy_token_id=0,
+        )
+        self.assertEqual(ids, [5, 6, 0, 0])
+        self.assertEqual(positions, [2, 3, 4, 5])
+        mask = buf.attention_mask()
+        self.assertEqual(len(mask), 4)
+        self.assertEqual(len(mask[0]), 2 + 4)
+        # Real query block sees prefix and itself but not dummy keys.
+        self.assertEqual(mask[0], [True, True, True, True, False, False])
+        # Dummy query rows only attend to themselves.
+        self.assertEqual(mask[2], [False] * 5 + [True])
+        self.assertEqual(mask[3], [False] * 5 + [True])
+
 
 if __name__ == "__main__":
     unittest.main()

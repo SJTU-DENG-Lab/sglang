@@ -216,6 +216,43 @@ class DllmBlockBuffer:
     def num_dummy(self) -> int:
         return sum(block.is_dummy for block in self.blocks)
 
+    def build_query(
+        self,
+        tokens_by_slot: dict[int, list[int]] | None = None,
+        *,
+        dummy_token_id: int,
+    ) -> tuple[list[int], list[int]]:
+        """Return flattened query token ids and absolute positions for a forward.
+
+        DUMMY slots use ``dummy_token_id`` placeholders; the caller must mask
+        them with ``attention_mask()`` and ignore their outputs.
+        """
+        tokens_by_slot = tokens_by_slot or {}
+        input_ids: list[int] = []
+        positions: list[int] = []
+        for slot, block in enumerate(self.blocks):
+            if block.is_dummy:
+                ids = [int(dummy_token_id)] * block.block_size
+            else:
+                ids = [int(tok) for tok in tokens_by_slot[slot]]
+                if len(ids) != block.block_size:
+                    raise ValueError(
+                        f"slot {slot} expected {block.block_size} tokens, got {len(ids)}"
+                    )
+            input_ids.extend(ids)
+            positions.extend(range(block.start, block.end))
+        return input_ids, positions
+
+    def attention_mask(self) -> list[list[bool]]:
+        from .block_causal import block_causal_mask
+
+        return block_causal_mask(
+            self.block_size,
+            self.prefix_len,
+            self.query_len,
+            dummy_blocks=self.dummy_block_indices,
+        )
+
     def get(self, block_id: int) -> BufferBlock:
         for block in self.blocks:
             if block.block_id == block_id:
