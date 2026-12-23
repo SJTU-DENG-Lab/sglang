@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -50,7 +51,8 @@ def handle_dllm_inference(server_args: Any):
             # Cap BOTH decode.max_bs AND decode.bs (get_batch_sizes_to_capture
             # reads decode.bs directly) to avoid OOM at bs=256.
             cur_max_bs = updated_cg.decode.max_bs
-            cap_bs = max(16, int(getattr(cfg, "pp_size", 1) or 1) * 4)
+            env_cap_bs = int(os.environ.get("SGLANG_DLLM_CG_MAX_BS", "0") or 0)
+            cap_bs = max(16, env_cap_bs, int(getattr(cfg, "pp_size", 1) or 1) * 4)
             cur_bs = list(updated_cg.decode.bs or [1, 2, 4, 8, 16])
             capped_bs = [b for b in cur_bs if b <= cap_bs] or [cap_bs]
             if cur_max_bs is None or cur_max_bs > cap_bs or cur_bs != capped_bs:
