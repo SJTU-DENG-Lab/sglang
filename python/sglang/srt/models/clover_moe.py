@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -302,6 +303,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
         frontier_ssm_ring: Optional[torch.Tensor],
         f_read_slot: Optional[torch.Tensor],
         f_write_slot: Optional[torch.Tensor],
+        unmasked_roll_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         seq_len = mixed_qkv.shape[0]
         if not supports_clover_multiblock_conv(
@@ -340,10 +342,23 @@ class CloverRadixLinearAttention(RadixLinearAttention):
         key = key.view(1, seq_len, self.num_k_heads, self.head_k_dim)
         value = value.view(1, seq_len, self.num_v_heads, self.head_v_dim)
 
-        # Official Clover preview reads clean committed SSM states only (no rolling
-        # of noisy ACTIVE tokens into history); only Horizontal PP ring writes gates.
-        if frontier_ssm_ring is not None:
+        # Official Clover preview reads clean committed SSM states for R=1;
+        # for Multi-Block MBD (R>1) or PP ring, rolling transient state forward in-register
+        # propagates leading block context to trailing ACTIVE blocks without mutating
+        # clean_ssm_states. Mask token positions are zero-gated so unresolved [MASK]
+        # tokens never corrupt the rolled transient SSM state.
+        total_blocks = seq_len // block_size
+        roll_mbd = (
+            os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "1") == "1"
+            and cu_blocks is not None
+            and total_blocks > cache_indices.numel()
+        )
+        if frontier_ssm_ring is not None or roll_mbd:
             g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+            if unmasked_roll_mask is not None:
+                m_f = unmasked_roll_mask.to(g.dtype)[:, None]
+                g = g * m_f
+                beta = beta * m_f
         else:
             g, beta = None, None
 
@@ -484,12 +499,12 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                     cu_list = [0]
                     b2r: list[int] = []
                     prev_list: list[int] = []
+                    roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "1") == "1"
                     for local_req_i, cnt in enumerate(preview_blk_counts):
                         base = cu_list[-1]
-                        for _ in range(cnt):
+                        for lb in range(cnt):
                             b2r.append(local_req_i)
-                            # Official Clover preview reads clean committed conv state
-                            prev_list.append(-1)
+                            prev_list.append(base + lb - 1 if (roll_conv and lb > 0) else -1)
                         cu_list.append(base + cnt)
                     p_valid = torch.zeros(
                         p_qkv.shape[0], dtype=torch.bool, device=device
@@ -500,6 +515,11 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                         if vtok > 0:
                             p_valid[pt : pt + min(ln, vtok)] = True
                         pt += ln
+                    mask_id = getattr(self, "mask_token_id", 151669)
+                    p_ids = torch.cat(
+                        [forward_batch.input_ids[s:e] for s, e in preview_slices], dim=0
+                    )
+                    p_unmasked = p_valid & (p_ids != mask_id)
                     p_out = self._run_zero_write_preview(
                         p_qkv,
                         p_a,
@@ -516,6 +536,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                         None,
                         None,
                         None,
+                        unmasked_roll_mask=p_unmasked,
                     )
                     p_pos = 0
                     for s, e in preview_slices:
@@ -549,12 +570,12 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             cu_list = [0]
             b2r = []
             prev_list = []
+            roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "1") == "1"
             for req_i, cnt in enumerate(blk_counts):
                 base = cu_list[-1]
-                for _ in range(cnt):
+                for lb in range(cnt):
                     b2r.append(req_i)
-                    # Clean-state preview: every ACTIVE block reads clean committed conv state
-                    prev_list.append(-1)
+                    prev_list.append(base + lb - 1 if (roll_conv and lb > 0) else -1)
                 cu_list.append(base + cnt)
             cu_blocks = torch.tensor(cu_list, dtype=torch.int32, device=device)
             block_to_req = torch.tensor(b2r, dtype=torch.int32, device=device)
@@ -571,6 +592,8 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             else:
                 valid_mask = torch.ones(seq_len, dtype=torch.bool, device=device)
 
+        mask_id = getattr(self, "mask_token_id", 151669)
+        unmasked_roll = valid_mask & (forward_batch.input_ids[:seq_len] != mask_id)
         return self._run_zero_write_preview(
             mixed_qkv,
             a,
@@ -587,6 +610,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             frontier_ssm_ring,
             f_read_slot,
             f_write_slot,
+            unmasked_roll_mask=unmasked_roll,
         )
 
 
