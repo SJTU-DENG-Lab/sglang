@@ -728,6 +728,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Block-buffer dLLM path: explicit block-causal mask over prefix + query blocks.
     dllm_block_causal: bool = False
     dllm_block_causal_mask: Optional[torch.Tensor] = None
+    dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
 
     # For extend
     extend_num_tokens: Optional[int] = None
@@ -1223,6 +1224,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
+            dllm_dummy_blocks=(
+                list(batch.dllm_dummy_blocks)
+                if batch.dllm_dummy_blocks is not None
+                else None
+            ),
             input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
             mm_inputs=batch.multimodal_inputs,
