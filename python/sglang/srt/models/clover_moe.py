@@ -317,6 +317,19 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                 "device/dtype/block_size."
             )
 
+        total_blocks = seq_len // block_size
+        roll_mbd = (
+            os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "0") == "1"
+            and cu_blocks is not None
+            and total_blocks > cache_indices.numel()
+        )
+        # Official BD-GDN preview uses independent symmetric conv from clean conv state
+        # so masked tokens in leading blocks never leak into trailing blocks' conv window.
+        preview_prev_blk = (
+            torch.full_like(block_prev_blk, -1)
+            if (roll_mbd and frontier_conv_ring is None)
+            else block_prev_blk
+        )
         conv_out = clover_multiblock_conv_triton(
             mixed_qkv,
             clean_conv_states=conv_states,
@@ -327,7 +340,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             block_size=block_size,
             active_valid_mask=valid_mask,
             block_to_req=block_to_req,
-            block_prev_blk=block_prev_blk,
+            block_prev_blk=preview_prev_blk,
             frontier_conv_ring=frontier_conv_ring,
             frontier_read_slot=f_read_slot,
             frontier_write_slot=f_write_slot,
@@ -342,21 +355,63 @@ class CloverRadixLinearAttention(RadixLinearAttention):
         key = key.view(1, seq_len, self.num_k_heads, self.head_k_dim)
         value = value.view(1, seq_len, self.num_v_heads, self.head_v_dim)
 
-        # Official Clover preview reads clean committed SSM states for R=1;
-        # for Multi-Block MBD (R>1) or PP ring, rolling transient state forward in-register
-        # propagates leading block context to trailing ACTIVE blocks without mutating
-        # clean_ssm_states. Mask token positions are zero-gated so unresolved [MASK]
-        # tokens never corrupt the rolled transient SSM state.
-        total_blocks = seq_len // block_size
-        roll_mbd = (
-            os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "0") == "1"
-            and cu_blocks is not None
-            and total_blocks > cache_indices.numel()
-        )
+        # Prefix-Contiguous Causal State Rolling (PCSR):
+        # Official Clover commits causal SSM states using left-only causal conv
+        # (never symmetric conv_right!). When rolling transient SSM state across
+        # concurrent ACTIVE blocks, compute separate causal state_key/state_value
+        # and roll ONLY the contiguous unmasked prefix of each block (cumprod) so
+        # zero [MASK] tokens ever contaminate causal conv or rolled GDN states.
+        state_key: Optional[torch.Tensor] = None
+        state_value: Optional[torch.Tensor] = None
         if frontier_ssm_ring is not None or roll_mbd:
-            g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+            # Causal conv for state update (no conv_right_weight): only inherit
+            # previous block's tail when that entire block is unmasked.
             if unmasked_roll_mask is not None:
-                m_f = unmasked_roll_mask.to(g.dtype)[:, None]
+                blk_unmasked = unmasked_roll_mask.view(total_blocks, block_size)
+                prefix_unmasked = (
+                    torch.cumprod(blk_unmasked.to(torch.int32), dim=1)
+                    .to(torch.bool)
+                    .view(seq_len)
+                )
+                blk_all_clean = blk_unmasked.all(dim=1)
+                safe_prev = torch.where(
+                    (block_prev_blk >= 0)
+                    & blk_all_clean[block_prev_blk.clamp_min(0)],
+                    block_prev_blk,
+                    torch.full_like(block_prev_blk, -1),
+                )
+            else:
+                prefix_unmasked = None
+                safe_prev = block_prev_blk
+
+            state_conv_out = clover_multiblock_conv_triton(
+                mixed_qkv,
+                clean_conv_states=conv_states,
+                cache_indices=cache_indices,
+                conv_weights=self.conv_weights,
+                bias=self.bias,
+                activation=self.activation,
+                block_size=block_size,
+                active_valid_mask=valid_mask,
+                block_to_req=block_to_req,
+                block_prev_blk=safe_prev,
+                frontier_conv_ring=frontier_conv_ring,
+                frontier_read_slot=f_read_slot,
+                frontier_write_slot=f_write_slot,
+                conv_mode="causal",
+                conv_right_weight=None,
+            )
+            _, state_key, state_value = torch.split(
+                state_conv_out, [self.q_dim, self.k_dim, self.v_dim], dim=-1
+            )
+            state_key = state_key.view(1, seq_len, self.num_k_heads, self.head_k_dim)
+            state_value = state_value.view(
+                1, seq_len, self.num_v_heads, self.head_v_dim
+            )
+
+            g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+            if prefix_unmasked is not None:
+                m_f = prefix_unmasked.to(g.dtype)[:, None]
                 g = g * m_f
                 beta = beta * m_f
         else:
@@ -374,6 +429,8 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             query,
             key,
             value,
+            state_key=state_key,
+            state_value=state_value,
             g=g,
             beta=beta,
             clean_ssm_states=ssm_states,
