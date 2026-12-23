@@ -32,6 +32,8 @@ class ReqDllmMixin:
         self.dllm_block: Optional[DllmBlock] = None
         self.dllm_incomplete_ids = array("q")
         self.dllm_algo_state = None
+        self.dllm_block_buffer = None
+        self.dllm_buffer_states = None
         self.dllm_phase: Optional[DllmReqPhase] = None
         if self.dllm_config is None:
             return
@@ -46,6 +48,23 @@ class ReqDllmMixin:
 
     def is_dllm(self: Req) -> bool:
         return self.dllm_config is not None
+
+    def is_dllm_block_buffer(self: Req) -> bool:
+        return self.dllm_config is not None and self.dllm_config.block_buffer_enabled
+
+    def init_dllm_block_buffer(self: Req, prompt_len: Optional[int] = None):
+        if not self.is_dllm_block_buffer():
+            return None
+        from sglang.srt.dllm.block_buffer import DllmBlockBuffer
+
+        if prompt_len is None:
+            prompt_len = len(self.origin_input_ids)
+        self.dllm_block_buffer = DllmBlockBuffer.from_prompt(
+            self.dllm_config.block_size,
+            self.dllm_config.block_buffer_size,
+            prompt_len,
+        )
+        return self.dllm_block_buffer
 
     def is_dllm_prefill(self: Req) -> bool:
         return self.dllm_phase in [

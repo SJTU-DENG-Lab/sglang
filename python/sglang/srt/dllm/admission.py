@@ -25,7 +25,8 @@ if TYPE_CHECKING:
 def block_quota(config: DllmConfig, *, input_tokens: int) -> int:
     if config.requires_separate_context_encoding:
         return input_tokens
-    return config.max_running_requests * config.block_size
+    slots = 1 if not config.block_buffer_enabled else config.block_buffer_size
+    return config.max_running_requests * config.block_size * slots
 
 
 class DllmAdmission:
