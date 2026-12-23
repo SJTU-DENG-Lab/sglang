@@ -730,6 +730,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dllm_block_size: int = 0
     dllm_block_causal_mask: Optional[torch.Tensor] = None
     dllm_valid_extend_lens: Optional[torch.Tensor] = None
+    dllm_to_cache_lens_cpu: Optional[List[int]] = None
     dllm_dummy_blocks: Optional[List[tuple[int, ...]]] = None
     dllm_active_blocks: Optional[List[tuple[int, ...]]] = None
     dllm_is_pure_prefill: bool = False
@@ -1238,6 +1239,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             dllm_active_blocks=(
                 list(batch.dllm_active_blocks)
                 if batch.dllm_active_blocks is not None
+                else None
+            ),
+            dllm_to_cache_lens_cpu=(
+                list(batch.dllm_to_cache_lens)
+                if getattr(batch, "dllm_to_cache_lens", None) is not None
                 else None
             ),
             dllm_is_pure_prefill=bool(getattr(batch, "dllm_is_pure_prefill", False)),

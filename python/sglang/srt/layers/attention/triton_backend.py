@@ -2401,7 +2401,11 @@ class TritonAttnBackend(AttentionBackend):
             return self.dllm_attention.forward_extend(layer, *args, **kwargs)
         if self.forward_metadata.block_boundaries is not None:
             kwargs["block_boundaries"] = self.forward_metadata.block_boundaries
-        if self.forward_metadata.dllm_block_causal:
+        # args[10] is `causal`: DECODER layers (e.g. Clover causal prefill/commit) must stay
+        # strictly causal even inside a DLLM_EXTEND batch; only ENCODER_ONLY preview layers
+        # engage block-causal attention.
+        is_layer_causal = bool(args[10]) if len(args) > 10 else False
+        if self.forward_metadata.dllm_block_causal and not is_layer_causal:
             kwargs["is_block_causal"] = True
             kwargs["dllm_block_size"] = self.forward_metadata.dllm_block_size
             kwargs["max_prefix_len"] = self.forward_metadata.dllm_max_prefix_len

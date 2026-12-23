@@ -585,6 +585,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     dllm_active_blocks: Optional[List[tuple[int, ...]]] = None
     # Per-request valid (non-DUMMY) extend length for native block-causal Triton kernels.
     dllm_valid_extend_lens: Optional[List[int]] = None
+    # Per-request leading TO_CACHE token count (blocks being committed to KV/SSM/Conv cache).
+    dllm_to_cache_lens: Optional[List[int]] = None
     # True when every request in this DLLM_EXTEND batch only encodes committed prompt/output tokens.
     dllm_is_pure_prefill: bool = False
     # Zero-Write Active KV flags populated by alloc_for_extend.
@@ -928,6 +930,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             dummy_per_req: List[tuple[int, ...]] = []
             active_per_req: List[tuple[int, ...]] = []
             valid_lens: List[int] = []
+            to_cache_lens: List[int] = []
             has_any_dummy = False
             all_dummy_trailing = True
             for req, ext_len in zip(reqs, extend_lens):
@@ -936,6 +939,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     dummy_per_req.append(())
                     active_per_req.append(())
                     valid_lens.append(ext_len)
+                    to_cache_lens.append(ext_len if self.dllm_is_pure_prefill else 0)
                 else:
                     num_slots = ext_len // blk
                     dummies = tuple(i for i in buf.dummy_block_indices if i < num_slots)
@@ -951,11 +955,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         if dummies != expected_trailing:
                             all_dummy_trailing = False
                     valid_lens.append((num_slots - len(dummies)) * blk)
+                    tc_slots = 0
+                    for i in range(min(num_slots, len(buf.blocks))):
+                        if buf.blocks[i].is_to_cache:
+                            tc_slots += 1
+                        else:
+                            break
+                    to_cache_lens.append(tc_slots * blk)
             self.dllm_dummy_blocks = dummy_per_req
             self.dllm_active_blocks = active_per_req
             self.dllm_valid_extend_lens = (
                 valid_lens if (has_any_dummy and all_dummy_trailing) else None
             )
+            self.dllm_to_cache_lens = to_cache_lens
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets

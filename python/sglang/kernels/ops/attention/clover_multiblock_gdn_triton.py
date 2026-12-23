@@ -180,6 +180,7 @@ def _clover_multiblock_gdn_vertical_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_V: tl.constexpr,
     HAS_SEPARATE_STATE_KV: tl.constexpr,
+    ROLL_STATE: tl.constexpr = True,
 ):
     """Fused in-register Multi-Block BD-GDN kernel (Zero-Write on clean_state_ptr)."""
     value_tile = tl.program_id(0)
@@ -205,18 +206,20 @@ def _clover_multiblock_gdn_vertical_kernel(
     key_mask = key_offsets < KEY_DIM
     value_mask = value_offsets < VALUE_DIM
 
-    # Load clean SSM state ONCE into FP32 registers [BLOCK_K, BLOCK_V]
+    # Load clean SSM state ONCE in its native contiguous [BLOCK_V, BLOCK_K] layout
+    # (128-bit coalesced HBM loads) and transpose to [BLOCK_K, BLOCK_V] in registers.
     state_offsets = (
         safe_cache_index * state_stride_slot
         + value_head * state_stride_h
-        + value_offsets[None, :] * state_stride_v
-        + key_offsets[:, None] * state_stride_k
+        + value_offsets[:, None] * state_stride_v
+        + key_offsets[None, :] * state_stride_k
     )
-    state_kv = tl.load(
+    state_vk = tl.load(
         clean_state_ptr + state_offsets,
-        mask=key_mask[:, None] & value_mask[None, :] & request_active,
+        mask=value_mask[:, None] & key_mask[None, :] & request_active,
         other=0.0,
     ).to(tl.float32)
+    state_kv = tl.trans(state_vk)
 
     logit_scale = tl.load(softmax_logit_scale_ptr + value_head).to(tl.float32)
     history_bias = tl.load(softmax_history_bias_ptr + value_head).to(tl.float32)
@@ -294,8 +297,8 @@ def _clover_multiblock_gdn_vertical_kernel(
             mask=token_mask[:, None] & value_mask[None, :],
         )
 
-        # Roll transient state forward in registers ONLY if another block follows
-        if blk_idx + 1 < blk_end:
+        # Roll transient state forward in registers ONLY if ROLL_STATE and another block follows
+        if ROLL_STATE and (blk_idx + 1 < blk_end):
             g_vec = tl.load(
                 g_ptr + tok_ids * g_stride_t + value_head * g_stride_h,
                 mask=active,
@@ -403,6 +406,7 @@ def _clover_block_pp_gdn_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_V: tl.constexpr,
     HAS_SEPARATE_STATE_KV: tl.constexpr,
+    ROLL_STATE: tl.constexpr = True,
 ):
     """Horizontal Async Block-PP BD-GDN kernel with stage-local transient SSM ring."""
     value_tile = tl.program_id(0)
@@ -714,7 +718,8 @@ def clover_multiblock_gdn_triton(
     if beta is not None and beta.ndim == 3:
         beta = beta.squeeze(0)
 
-    # Provide dummy 2D tensors if single-block mode doesn't pass g/beta
+    # Provide dummy 2D tensors if single-block / clean-preview mode doesn't pass g/beta
+    roll_state = (g is not None) and (beta is not None)
     if g is None:
         g = torch.zeros((num_tokens, num_v_heads), dtype=torch.float32, device=device)
     if beta is None:
@@ -877,6 +882,7 @@ def clover_multiblock_gdn_triton(
         BLOCK_K=block_k,
         BLOCK_V=block_v,
         HAS_SEPARATE_STATE_KV=has_sep_skv,
+        ROLL_STATE=roll_state,
         num_warps=4,
         num_stages=2,
     )

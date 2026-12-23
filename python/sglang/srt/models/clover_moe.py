@@ -113,13 +113,26 @@ class CloverRouterGate(ReplicatedLinear):
         self.top_k = top_k
         self.top_p = top_p
         self.preview_block_size = None
+        self.preview_block_mask: Optional[list[bool]] = None
 
     def forward(self, x):
         logits, bias = super().forward(x)
-        if self.preview_block_size is not None and x.shape[0] % self.preview_block_size == 0:
-            logits = block_coreset(
-                logits, self.preview_block_size, self.top_k, self.top_p
-            )
+        blk_sz = self.preview_block_size
+        if blk_sz is not None and x.shape[0] % blk_sz == 0:
+            mask = self.preview_block_mask
+            if mask is None or all(mask):
+                logits = block_coreset(logits, blk_sz, self.top_k, self.top_p)
+            elif any(mask):
+                # Apply coreset only to ACTIVE preview blocks; keep TO_CACHE causal commit blocks unmasked.
+                num_blocks = x.shape[0] // blk_sz
+                preview_idx = [i for i in range(min(num_blocks, len(mask))) if mask[i]]
+                if preview_idx:
+                    logits_3d = logits.view(num_blocks, blk_sz, -1).clone()
+                    idx_t = torch.tensor(preview_idx, dtype=torch.long, device=logits.device)
+                    sel = logits_3d.index_select(0, idx_t).reshape(-1, logits.shape[-1])
+                    sel = block_coreset(sel, blk_sz, self.top_k, self.top_p)
+                    logits_3d.index_copy_(0, idx_t, sel.view(len(preview_idx), blk_sz, -1))
+                    logits = logits_3d.view_as(logits)
         return logits, bias
 
 
@@ -161,17 +174,32 @@ class CloverSparseMoeBlock(Qwen2MoeSparseMoeBlock):
         ):
             return super().forward(hidden_states, forward_batch, defer_finalize)
         # Under Multi-Block MBD and Horizontal Async Block-PP, every token sequence
-        # is a multiple of dllm_block_size; apply coreset independently per block.
+        # is a multiple of dllm_block_size; apply coreset only to ACTIVE preview blocks
+        # (never to TO_CACHE causal commit blocks).
         blk_sz = int(
             getattr(forward_batch, "dllm_block_size", 0) or self.default_block_size
         )
         if hidden_states.shape[0] % blk_sz != 0:
             blk_sz = hidden_states.shape[0] // max(1, forward_batch.batch_size)
+        to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
+        ext_lens = forward_batch.extend_seq_lens_cpu
+        preview_mask: Optional[list[bool]] = None
+        if to_cache_lens is not None and ext_lens is not None and any(tc > 0 for tc in to_cache_lens):
+            preview_mask = []
+            for el, tc in zip(ext_lens, to_cache_lens):
+                n_blks = int(el) // blk_sz
+                n_tc = min(n_blks, int(tc) // blk_sz)
+                preview_mask.extend([False] * n_tc)
+                preview_mask.extend([True] * (n_blks - n_tc))
+            if not any(preview_mask):
+                return super().forward(hidden_states, forward_batch, defer_finalize)
         self.gate.preview_block_size = blk_sz
+        self.gate.preview_block_mask = preview_mask
         try:
             return super().forward(hidden_states, forward_batch, defer_finalize)
         finally:
             self.gate.preview_block_size = None
+            self.gate.preview_block_mask = None
 
 
 class CloverRadixLinearAttention(RadixLinearAttention):
@@ -180,76 +208,102 @@ class CloverRadixLinearAttention(RadixLinearAttention):
     - Multi-Block Zero-Write BD-GDN (Vertical fused in-register & Horizontal PP ring)
     """
 
-    def forward(self, forward_batch: ForwardBatch, mixed_qkv, a, b):
-        # Pure prefill or non-dLLM forward commits cleanly via standard causal GDN.
-        if not forward_batch.forward_mode.is_dllm_extend() or getattr(
-            forward_batch, "dllm_is_pure_prefill", False
-        ):
-            return super().forward(forward_batch, mixed_qkv, a, b)
+    def _causal_commit_subset(
+        self,
+        backend,
+        forward_batch: ForwardBatch,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        mixed_qkv_sub: torch.Tensor,
+        a_sub: torch.Tensor,
+        b_sub: torch.Tensor,
+        commit_req_indices: list[int],
+        commit_lens: list[int],
+    ) -> torch.Tensor:
+        """Causal Conv1D + Causal GDN commit for TO_CACHE blocks (updates states in-place)."""
+        from sglang.srt.layers.attention.linear.gdn_backend import (
+            causal_conv1d_fn,
+            causal_conv1d_fn_triton,
+        )
 
-        backend = get_attn_backend().linear_attn_backend
-        assert isinstance(mixed_qkv, torch.Tensor)
-        seq_len = mixed_qkv.shape[0]
-        device = mixed_qkv.device
-        cache_indices = backend.forward_metadata.mamba_cache_indices
-        cache = backend.state_layer_cache(self.layer_id)
-        conv_states = cache.conv[0]
-        ssm_states = cache.temporal
+        device = mixed_qkv_sub.device
+        req_idx_t = torch.tensor(commit_req_indices, dtype=torch.long, device=device)
+        sub_cache_indices = cache_indices.index_select(0, req_idx_t)
+        cu_list = [0]
+        for ln in commit_lens:
+            cu_list.append(cu_list[-1] + ln)
+        sub_query_start_loc = torch.tensor(cu_list, dtype=torch.int32, device=device)
 
-        block_size = int(getattr(forward_batch, "dllm_block_size", 0) or 0)
-        if block_size <= 0:
-            block_size = seq_len // max(1, forward_batch.batch_size)
-        total_blocks = seq_len // block_size
-
-        # Build per-block metadata for Vertical Multi-Block or Horizontal Async PP.
-        pp_meta = getattr(forward_batch, "dllm_pp_block_meta", None)
-        frontier_ssm_ring = None
-        frontier_conv_ring = None
-        if pp_meta is not None and hasattr(backend, "get_frontier_ring_tensors"):
-            frontier_ssm_ring, frontier_conv_ring = backend.get_frontier_ring_tensors(
-                self.layer_id
-            )
-
-        if pp_meta is not None and frontier_ssm_ring is not None:
-            block_to_req = pp_meta.block_to_req
-            block_prev_blk = pp_meta.block_prev_blk
-            f_read_slot = pp_meta.frontier_read_slot
-            f_write_slot = pp_meta.frontier_write_slot
-            cu_blocks = None
-            valid_mask = (
-                pp_meta.active_valid_mask
-                if pp_meta.active_valid_mask is not None
-                else torch.ones(seq_len, dtype=torch.bool, device=device)
-            )
+        if forward_batch.extend_prefix_lens is not None:
+            sub_prefix_lens = forward_batch.extend_prefix_lens.index_select(0, req_idx_t)
+            has_init = sub_prefix_lens > 0
         else:
-            extend_lens = forward_batch.extend_seq_lens_cpu
-            if extend_lens is None:
-                extend_lens = forward_batch.extend_seq_lens.tolist()
-            blk_counts = [int(el) // block_size for el in extend_lens]
-            cu_list = [0]
-            b2r: list[int] = []
-            prev_list: list[int] = []
-            for req_i, cnt in enumerate(blk_counts):
-                base = cu_list[-1]
-                for local_b in range(cnt):
-                    b2r.append(req_i)
-                    prev_list.append(base + local_b - 1 if local_b > 0 else -1)
-                cu_list.append(base + cnt)
-            cu_blocks = torch.tensor(cu_list, dtype=torch.int32, device=device)
-            block_to_req = torch.tensor(b2r, dtype=torch.int32, device=device)
-            block_prev_blk = torch.tensor(prev_list, dtype=torch.int32, device=device)
-            f_read_slot = None
-            f_write_slot = None
-            valid_lens = getattr(forward_batch, "dllm_valid_extend_lens", None)
-            if valid_lens is not None:
-                valid_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
-                pt = 0
-                for el, vl in zip(extend_lens, valid_lens.tolist()):
-                    valid_mask[pt : pt + min(int(el), int(vl))] = True
-                    pt += int(el)
-            else:
-                valid_mask = torch.ones(seq_len, dtype=torch.bool, device=device)
+            sub_prefix_lens = None
+            has_init = torch.ones(len(commit_req_indices), dtype=torch.bool, device=device)
+        retained = getattr(forward_batch, "retained_recurrent_state", None)
+        if retained is not None:
+            has_init = has_init | retained.index_select(0, req_idx_t)
 
+        conv_fn = (
+            causal_conv1d_fn_triton
+            if not conv_states.is_contiguous()
+            else causal_conv1d_fn
+        )
+        conv_out = conv_fn(
+            mixed_qkv_sub.transpose(0, 1).contiguous(),
+            self.conv_weights,
+            self.bias,
+            activation=self.activation,
+            conv_states=conv_states,
+            has_initial_state=has_init,
+            cache_indices=sub_cache_indices,
+            query_start_loc=sub_query_start_loc,
+            seq_lens_cpu=commit_lens,
+        ).transpose(0, 1)[: mixed_qkv_sub.shape[0]]
+
+        query_c, key_c, value_c = backend._split_eager_qkv(self, conv_out)
+        if backend.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+            g_c = beta_c = None
+        else:
+            g_c, beta_c = backend._prefill_gates(self, a_sub, b_sub)
+        result = backend.kernel_dispatcher.extend(
+            q=query_c,
+            k=key_c,
+            v=value_c,
+            g=g_c,
+            beta=beta_c,
+            ssm_states=ssm_states,
+            cache_indices=sub_cache_indices,
+            query_start_loc=sub_query_start_loc,
+            a=a_sub,
+            b=b_sub,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            layer_id=self.layer_id,
+            extend_prefix_lens=sub_prefix_lens,
+        )
+        return result[0]
+
+    def _run_zero_write_preview(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        block_size: int,
+        valid_mask: torch.Tensor,
+        block_to_req: torch.Tensor,
+        block_prev_blk: torch.Tensor,
+        cu_blocks: Optional[torch.Tensor],
+        frontier_conv_ring: Optional[torch.Tensor],
+        frontier_ssm_ring: Optional[torch.Tensor],
+        f_read_slot: Optional[torch.Tensor],
+        f_write_slot: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        seq_len = mixed_qkv.shape[0]
         if not supports_clover_multiblock_conv(
             mixed_qkv,
             conv_weights=self.conv_weights,
@@ -286,13 +340,9 @@ class CloverRadixLinearAttention(RadixLinearAttention):
         key = key.view(1, seq_len, self.num_k_heads, self.head_k_dim)
         value = value.view(1, seq_len, self.num_v_heads, self.head_v_dim)
 
-        # Compute gating (g, beta) only when state roll-forward is needed
-        # (multi-block per request OR PP frontier ring writes).
-        needs_roll = (
-            frontier_ssm_ring is not None
-            or total_blocks > forward_batch.batch_size
-        )
-        if needs_roll:
+        # Official Clover preview reads clean committed SSM states only (no rolling
+        # of noisy ACTIVE tokens into history); only Horizontal PP ring writes gates.
+        if frontier_ssm_ring is not None:
             g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         else:
             g, beta = None, None
@@ -325,6 +375,218 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             block_to_req=block_to_req,
             frontier_read_slot=f_read_slot,
             frontier_write_slot=f_write_slot,
+        )
+
+    def forward(self, forward_batch: ForwardBatch, mixed_qkv, a, b):
+        # Pure prefill or non-dLLM forward commits cleanly via standard causal GDN.
+        if not forward_batch.forward_mode.is_dllm_extend() or getattr(
+            forward_batch, "dllm_is_pure_prefill", False
+        ):
+            return super().forward(forward_batch, mixed_qkv, a, b)
+
+        backend = get_attn_backend().linear_attn_backend
+        assert isinstance(mixed_qkv, torch.Tensor)
+        seq_len = mixed_qkv.shape[0]
+        device = mixed_qkv.device
+        cache_indices = backend.forward_metadata.mamba_cache_indices
+        cache = backend.state_layer_cache(self.layer_id)
+        conv_states = cache.conv[0]
+        ssm_states = cache.temporal
+
+        block_size = int(getattr(forward_batch, "dllm_block_size", 0) or 0)
+        if block_size <= 0:
+            block_size = seq_len // max(1, forward_batch.batch_size)
+
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        if extend_lens is None:
+            extend_lens = forward_batch.extend_seq_lens.tolist()
+        extend_lens = [int(el) for el in extend_lens]
+
+        to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
+        if to_cache_lens is not None:
+            to_cache_lens = [min(int(tc), el) for tc, el in zip(to_cache_lens, extend_lens)]
+            total_to_cache = sum(to_cache_lens)
+            # Fast path 1: 100% TO_CACHE commit step (e.g. buf=1 commit step) ->
+            # exact standard causal Conv1D + GDN commit!
+            if total_to_cache == seq_len and seq_len > 0:
+                return super().forward(forward_batch, mixed_qkv, a, b)
+            # Mixed path: split leading TO_CACHE causal commit from trailing ACTIVE preview
+            # so preview immediately sees the newly committed clean_conv/clean_ssm states.
+            if total_to_cache > 0:
+                out_full = torch.empty(
+                    (1, seq_len, self.num_v_heads, self.head_v_dim),
+                    dtype=mixed_qkv.dtype,
+                    device=device,
+                )
+                commit_slices: list[tuple[int, int]] = []
+                commit_req_indices: list[int] = []
+                commit_lens_nonzero: list[int] = []
+
+                preview_slices: list[tuple[int, int]] = []
+                preview_req_indices: list[int] = []
+                preview_blk_counts: list[int] = []
+                preview_valid_toks: list[int] = []
+
+                valid_lens_t = getattr(forward_batch, "dllm_valid_extend_lens", None)
+                valid_lens_list = (
+                    [int(x) for x in valid_lens_t.tolist()]
+                    if valid_lens_t is not None
+                    else extend_lens
+                )
+
+                offset = 0
+                for req_i, (el, tc, vl) in enumerate(
+                    zip(extend_lens, to_cache_lens, valid_lens_list)
+                ):
+                    if tc > 0:
+                        commit_slices.append((offset, offset + tc))
+                        commit_req_indices.append(req_i)
+                        commit_lens_nonzero.append(tc)
+                    rem = el - tc
+                    if rem > 0:
+                        preview_slices.append((offset + tc, offset + el))
+                        preview_req_indices.append(req_i)
+                        preview_blk_counts.append(rem // block_size)
+                        preview_valid_toks.append(max(0, min(rem, vl - tc)))
+                    offset += el
+
+                # Phase 1: Causal commit of TO_CACHE blocks -> updates conv_states & ssm_states in-place
+                commit_qkv = torch.cat([mixed_qkv[s:e] for s, e in commit_slices], dim=0)
+                commit_a = torch.cat([a[s:e] for s, e in commit_slices], dim=0)
+                commit_b = torch.cat([b[s:e] for s, e in commit_slices], dim=0)
+                commit_out = self._causal_commit_subset(
+                    backend,
+                    forward_batch,
+                    conv_states,
+                    ssm_states,
+                    cache_indices,
+                    commit_qkv,
+                    commit_a,
+                    commit_b,
+                    commit_req_indices,
+                    commit_lens_nonzero,
+                )
+                c_pos = 0
+                for s, e in commit_slices:
+                    ln = e - s
+                    out_full[:, s:e] = commit_out[:, c_pos : c_pos + ln]
+                    c_pos += ln
+
+                # Phase 2: Zero-Write preview of remaining ACTIVE/DUMMY blocks
+                if preview_slices:
+                    p_qkv = torch.cat([mixed_qkv[s:e] for s, e in preview_slices], dim=0)
+                    p_a = torch.cat([a[s:e] for s, e in preview_slices], dim=0)
+                    p_b = torch.cat([b[s:e] for s, e in preview_slices], dim=0)
+                    p_req_t = torch.tensor(
+                        preview_req_indices, dtype=torch.long, device=device
+                    )
+                    p_cache_idx = cache_indices.index_select(0, p_req_t)
+                    cu_list = [0]
+                    b2r: list[int] = []
+                    prev_list: list[int] = []
+                    for local_req_i, cnt in enumerate(preview_blk_counts):
+                        base = cu_list[-1]
+                        for _ in range(cnt):
+                            b2r.append(local_req_i)
+                            # Official Clover preview reads clean committed conv state
+                            prev_list.append(-1)
+                        cu_list.append(base + cnt)
+                    p_valid = torch.zeros(
+                        p_qkv.shape[0], dtype=torch.bool, device=device
+                    )
+                    pt = 0
+                    for cnt, vtok in zip(preview_blk_counts, preview_valid_toks):
+                        ln = cnt * block_size
+                        if vtok > 0:
+                            p_valid[pt : pt + min(ln, vtok)] = True
+                        pt += ln
+                    p_out = self._run_zero_write_preview(
+                        p_qkv,
+                        p_a,
+                        p_b,
+                        conv_states,
+                        ssm_states,
+                        p_cache_idx,
+                        block_size,
+                        p_valid,
+                        torch.tensor(b2r, dtype=torch.int32, device=device),
+                        torch.tensor(prev_list, dtype=torch.int32, device=device),
+                        torch.tensor(cu_list, dtype=torch.int32, device=device),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    p_pos = 0
+                    for s, e in preview_slices:
+                        ln = e - s
+                        out_full[:, s:e] = p_out[:, p_pos : p_pos + ln]
+                        p_pos += ln
+                return out_full
+
+        # Fast path 2: Pure ACTIVE preview (or Horizontal Async Block-PP)
+        pp_meta = getattr(forward_batch, "dllm_pp_block_meta", None)
+        frontier_ssm_ring = None
+        frontier_conv_ring = None
+        if pp_meta is not None and hasattr(backend, "get_frontier_ring_tensors"):
+            frontier_ssm_ring, frontier_conv_ring = backend.get_frontier_ring_tensors(
+                self.layer_id
+            )
+
+        if pp_meta is not None and frontier_ssm_ring is not None:
+            block_to_req = pp_meta.block_to_req
+            block_prev_blk = pp_meta.block_prev_blk
+            f_read_slot = pp_meta.frontier_read_slot
+            f_write_slot = pp_meta.frontier_write_slot
+            cu_blocks = None
+            valid_mask = (
+                pp_meta.active_valid_mask
+                if pp_meta.active_valid_mask is not None
+                else torch.ones(seq_len, dtype=torch.bool, device=device)
+            )
+        else:
+            blk_counts = [el // block_size for el in extend_lens]
+            cu_list = [0]
+            b2r = []
+            prev_list = []
+            for req_i, cnt in enumerate(blk_counts):
+                base = cu_list[-1]
+                for _ in range(cnt):
+                    b2r.append(req_i)
+                    # Clean-state preview: every ACTIVE block reads clean committed conv state
+                    prev_list.append(-1)
+                cu_list.append(base + cnt)
+            cu_blocks = torch.tensor(cu_list, dtype=torch.int32, device=device)
+            block_to_req = torch.tensor(b2r, dtype=torch.int32, device=device)
+            block_prev_blk = torch.tensor(prev_list, dtype=torch.int32, device=device)
+            f_read_slot = None
+            f_write_slot = None
+            valid_lens = getattr(forward_batch, "dllm_valid_extend_lens", None)
+            if valid_lens is not None:
+                valid_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
+                pt = 0
+                for el, vl in zip(extend_lens, valid_lens.tolist()):
+                    valid_mask[pt : pt + min(int(el), int(vl))] = True
+                    pt += int(el)
+            else:
+                valid_mask = torch.ones(seq_len, dtype=torch.bool, device=device)
+
+        return self._run_zero_write_preview(
+            mixed_qkv,
+            a,
+            b,
+            conv_states,
+            ssm_states,
+            cache_indices,
+            block_size,
+            valid_mask,
+            block_to_req,
+            block_prev_blk,
+            cu_blocks,
+            frontier_conv_ring,
+            frontier_ssm_ring,
+            f_read_slot,
+            f_write_slot,
         )
 
 
@@ -602,11 +864,22 @@ class CloverAttentionDecoderLayer(nn.Module):
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions, hidden_states=hidden_states
         )
-        attn = (
-            self.attn_preview
-            if forward_batch.forward_mode.is_dllm_extend()
-            else self.attn
+        is_preview = (
+            forward_batch.forward_mode.is_dllm_extend()
+            and not getattr(forward_batch, "dllm_is_pure_prefill", False)
         )
+        if is_preview:
+            to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
+            ext_lens = forward_batch.extend_seq_lens_cpu
+            if (
+                to_cache_lens is not None
+                and ext_lens is not None
+                and len(to_cache_lens) == len(ext_lens)
+                and all(int(tc) >= int(el) for tc, el in zip(to_cache_lens, ext_lens))
+            ):
+                # Pure TO_CACHE commit step (e.g. buf=1) -> exact causal full-attention!
+                is_preview = False
+        attn = self.attn_preview if is_preview else self.attn
         attn_output = attn(q, k, v, forward_batch)
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
