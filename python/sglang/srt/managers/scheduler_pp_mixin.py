@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
@@ -302,6 +303,7 @@ class SchedulerPPMixin:
                         )
                     )
                 self._pp_commit_proxy_send_work()
+                early_proxy_sent = False
                 if cur_batch:
                     result, self.launch_event = self._pp_launch_batch(
                         mb_id,
@@ -310,6 +312,16 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if (
+                        cur_batch.is_dllm()
+                        and not self.pp_group.is_last_rank
+                        and os.environ.get("SGLANG_DLLM_PP_EARLY_PROXY", "1") != "0"
+                    ):
+                        # Dispatch dLLM hidden states to the next PP stage
+                        # immediately after forward launch so stage k+1 overlaps
+                        # with stage k's output exchange and CPU block FSM update.
+                        self._pp_send_proxy_to_next_stage(result)
+                        early_proxy_sent = True
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -332,7 +344,7 @@ class SchedulerPPMixin:
                         )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
                 if not self.pp_group.is_last_rank:
-                    if cur_batch:
+                    if cur_batch and not early_proxy_sent:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
