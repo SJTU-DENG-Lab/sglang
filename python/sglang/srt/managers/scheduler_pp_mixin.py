@@ -1419,8 +1419,8 @@ class SchedulerPPMixin:
                     ),
                 }
             if getattr(batch.dllm_config, "block_buffer_enabled", False):
-                # Pack all block-buffer outputs into ONE single contiguous int64 tensor
-                # so PP output relay issues 1 NCCL P2P op instead of 6:
+                # Pack all block-buffer outputs into ONE single contiguous int64
+                # GPU tensor (zero .cpu().tolist() syncs on sender):
                 # [bs, slot_counts(bs), tokens(total_slots*B), packed_flags(total_slots)]
                 # where packed_flags = (active << 17) | (finished << 16) | (post_edit & 0xFFFF)
                 states = result.dllm_algo_state or []
@@ -1429,23 +1429,26 @@ class SchedulerPPMixin:
                 flat_toks = [
                     tok for req_toks in result.next_token_ids for tok in req_toks
                 ]
-                packed_flags: list[int] = []
-                for st in states:
-                    fin_l = st["finished_cpu"]
-                    pe_l = st["post_edit_steps"].cpu().tolist()
-                    act_l = st["active_mask"].cpu().tolist()
-                    for f_v, p_v, a_v in zip(fin_l, pe_l, act_l):
-                        packed_flags.append(
-                            ((1 if a_v else 0) << 17)
-                            | ((1 if f_v else 0) << 16)
-                            | (int(p_v) & 0xFFFF)
-                        )
-                payload = [bs] + slot_counts + flat_toks + packed_flags
-                return {
-                    "next_token_ids": torch.tensor(
-                        payload, dtype=torch.int64, device=device
-                    ),
-                }
+                header_and_toks = torch.tensor(
+                    [bs] + slot_counts + flat_toks,
+                    dtype=torch.int64,
+                    device=device,
+                )
+                if states:
+                    fin_gpu = torch.cat(
+                        [st["finished"].to(device=device, dtype=torch.int64) for st in states]
+                    )
+                    pe_gpu = torch.cat(
+                        [st["post_edit_steps"].to(device=device, dtype=torch.int64) for st in states]
+                    )
+                    act_gpu = torch.cat(
+                        [st["active_mask"].to(device=device, dtype=torch.int64) for st in states]
+                    )
+                    flags_gpu = (act_gpu << 17) | (fin_gpu << 16) | (pe_gpu & 0xFFFF)
+                    packed = torch.cat([header_and_toks, flags_gpu], dim=0)
+                else:
+                    packed = header_and_toks
+                return {"next_token_ids": packed}
 
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
@@ -1808,6 +1811,9 @@ class SchedulerPPMixin:
                 )
             if getattr(batch.dllm_config, "block_buffer_enabled", False):
                 block_size = int(batch.dllm_config.block_size)
+                packed_gpu = pp_outputs["next_token_ids"].to(
+                    device=self.device, dtype=torch.int64
+                )
                 bs = int(raw[0])
                 slot_counts = [int(x) for x in raw[1 : 1 + bs]]
                 total_slots = sum(slot_counts)
@@ -1815,13 +1821,12 @@ class SchedulerPPMixin:
                 tok_end = tok_start + total_slots * block_size
                 toks_flat = raw[tok_start:tok_end]
                 flags_flat = raw[tok_end : tok_end + total_slots]
-                device = self.device
                 fin_all = [bool((f >> 16) & 1) for f in flags_flat]
-                pe_all = [int(f & 0xFFFF) for f in flags_flat]
-                act_all = [bool((f >> 17) & 1) for f in flags_flat]
-                fin_t = torch.tensor(fin_all, dtype=torch.bool, device=device)
-                pe_t = torch.tensor(pe_all, dtype=torch.int32, device=device)
-                act_t = torch.tensor(act_all, dtype=torch.bool, device=device)
+                # Unpack GPU tensors directly from the received GPU payload (zero H2D).
+                flags_gpu = packed_gpu[tok_end : tok_end + total_slots]
+                fin_t = ((flags_gpu >> 16) & 1).to(torch.bool)
+                pe_t = (flags_gpu & 0xFFFF).to(torch.int32)
+                act_t = ((flags_gpu >> 17) & 1).to(torch.bool)
                 next_tok_lists: list[list[int]] = []
                 new_states: list[dict] = []
                 slot_off = 0
@@ -2509,6 +2514,19 @@ class SchedulerPPMixin:
                     trace_only=True,
                 )
                 if pp_proxy_tensors is not None:
+                    # Fail-fast cross-stage shape check for dLLM batches so any
+                    # rank schedule divergence raises cleanly instead of misaligning tokens.
+                    if cur_batch.is_dllm() and cur_batch.extend_lens is not None:
+                        hs = pp_proxy_tensors.tensors.get("hidden_states")
+                        expected_toks = sum(int(x) for x in cur_batch.extend_lens)
+                        if isinstance(hs, torch.Tensor) and hs.shape[0] != expected_toks:
+                            raise RuntimeError(
+                                f"PP dLLM cross-stage token mismatch on pp_rank="
+                                f"{get_parallel().pp_rank} mb_id={mb_id}: "
+                                f"proxy hidden_states rows={hs.shape[0]} != "
+                                f"local extend_lens sum={expected_toks} "
+                                f"(rids={[r.rid for r in cur_batch.reqs]})"
+                            )
                     # Prevent allocator reuse of received tensors while the forward
                     # stream is still consuming them.
                     for tensor in pp_proxy_tensors.tensors.values():

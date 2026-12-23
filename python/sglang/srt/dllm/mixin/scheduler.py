@@ -443,9 +443,20 @@ class SchedulerDllmMixin:
                 req.dllm_algo_state = self._shift_dllm_buffer_algo_state(
                     state, len(committed_blocks)
                 )
+                if req.output_ids:
+                    if req.dllm_algo_state is None:
+                        import torch
+
+                        req.dllm_algo_state = {
+                            "finished": torch.zeros(0, dtype=torch.bool),
+                            "post_edit_steps": torch.zeros(0, dtype=torch.int32),
+                        }
+                    req.dllm_algo_state["committed_token_ids"] = list(req.output_ids)
                 req.dllm_buffer_pending_checkpoint_end = buf.prefix_len
                 req._sync_buffer_fill_ids()
             else:
+                if state is not None and req.output_ids:
+                    state["committed_token_ids"] = list(req.output_ids)
                 req.dllm_algo_state = state
 
             # Check context length / completion before activating new slots.
@@ -585,11 +596,22 @@ class SchedulerDllmMixin:
                 target_ms = float(
                     self.dllm_config.algorithm_config.get("pp_target_step_ms", 25.0)
                 )
-                prefill_blocks = self._dllm_prefill_chunk_policy.select(
-                    waiting_blocks=waiting_blocks,
-                    last_step_ms=self._dllm_last_step_ms,
-                    target_step_ms=target_ms,
-                )
+                if get_parallel().pp_size > 1:
+                    # Deterministic cross-rank chunk budget under PP>1 (never
+                    # read rank-local wall-clock timing into schedule decisions).
+                    fixed_blocks = int(
+                        self.dllm_config.algorithm_config.get(
+                            "pp_prefill_chunk_blocks",
+                            max(4, self.dllm_config.block_buffer_size),
+                        )
+                    )
+                    prefill_blocks = min(waiting_blocks, max(1, fixed_blocks))
+                else:
+                    prefill_blocks = self._dllm_prefill_chunk_policy.select(
+                        waiting_blocks=waiting_blocks,
+                        last_step_ms=self._dllm_last_step_ms,
+                        target_step_ms=target_ms,
+                    )
                 if prefill_blocks > 0:
                     adder.rem_block_tokens = min(
                         adder.rem_block_tokens, prefill_blocks * blk
@@ -830,20 +852,10 @@ class SchedulerDllmMixin:
         """Process incoming DLLM requests with resource allocation and preemption."""
         adder = admission.adder
         unschedulable = None
-        pp_size = get_parallel().pp_size
-        # Under PP>1, split concurrent requests across micro-batches so every PP
-        # stage executes distinct block batches concurrently (near-zero bubble).
-        pp_mb_req_cap = (
-            max(1, (len(reqs) + pp_size - 1) // pp_size)
-            if (pp_size > 1 and len(reqs) > 1)
-            else None
-        )
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(reqs)
         ) as scan:
             for req in reqs:
-                if pp_mb_req_cap is not None and len(adder.can_run_list) >= pp_mb_req_cap:
-                    break
                 if (
                     getattr(self.dllm_config, "block_buffer_enabled", False)
                     and adder.can_run_list

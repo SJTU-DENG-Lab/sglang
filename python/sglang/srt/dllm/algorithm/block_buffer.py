@@ -37,6 +37,12 @@ class BlockBufferJointThreshold(DllmAlgorithm):
             "max_post_edit_steps", 16
         )
         self.penalty_lambda = config.algorithm_config.get("penalty_lambda", 0.0)
+        self.presence_penalty = float(
+            config.algorithm_config.get("presence_penalty", 0.0)
+        )
+        self.repetition_penalty = float(
+            config.algorithm_config.get("repetition_penalty", 1.0)
+        )
 
     def max_steps(self, block_size: int) -> int:
         return block_size + self.max_post_edit_steps + 1
@@ -161,10 +167,52 @@ class BlockBufferJointThreshold(DllmAlgorithm):
                 algo_states, slot_counts, device
             )
 
+        logits_2d = full_logits.view(total_slots * block_size, -1)
+        if (
+            self.presence_penalty != 0.0 or self.repetition_penalty != 1.0
+        ) and isinstance(algo_states, list):
+            # Apply Clover-compatible presence/repetition penalty over committed
+            # generated tokens only (fp32 rounding boundary matching HF).
+            logits_fp32 = logits_2d.float()
+            vocab_size = logits_fp32.shape[-1]
+            slot_off = 0
+            for req_idx, num_slots in enumerate(slot_counts):
+                carried = (
+                    algo_states[req_idx]
+                    if req_idx < len(algo_states)
+                    and isinstance(algo_states[req_idx], dict)
+                    else None
+                )
+                committed_ids = (
+                    carried.get("committed_token_ids")
+                    if carried is not None
+                    else None
+                )
+                if committed_ids:
+                    t0 = slot_off * block_size
+                    t1 = (slot_off + num_slots) * block_size
+                    uniq = torch.tensor(
+                        committed_ids, dtype=torch.long, device=device
+                    )
+                    uniq = uniq[(uniq >= 0) & (uniq < vocab_size)].unique()
+                    if uniq.numel() > 0:
+                        req_logits = logits_fp32[t0:t1]
+                        if self.presence_penalty != 0.0:
+                            req_logits[:, uniq] -= self.presence_penalty
+                        if self.repetition_penalty != 1.0:
+                            vals = req_logits[:, uniq]
+                            req_logits[:, uniq] = torch.where(
+                                vals > 0,
+                                vals / self.repetition_penalty,
+                                vals * self.repetition_penalty,
+                            )
+                slot_off += num_slots
+            logits_2d = logits_fp32
+
         updated_ids, finished_out, post_edit_steps = (
             block_buffer_joint_threshold_step_torch(
                 input_ids=input_ids.view(-1),
-                full_logits=full_logits.view(total_slots * block_size, -1),
+                full_logits=logits_2d,
                 prompt_masks=prompt_masks,
                 finished=finished,
                 post_edit_steps=post_edit_steps,
