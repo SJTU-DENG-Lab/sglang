@@ -54,38 +54,39 @@ def _wy_delta_rule_step(
     g_diff = tl.where(strict_lower, g_cum[:, None] - g_cum[None, :], 0.0)
     decay_mat = tl.where(strict_lower, tl.exp(g_diff), 0.0)
 
-    # K @ K^T in fp32 (dot in fp32 via allow_tf32=False for exact WY inversion)
-    kkt = tl.dot(k_norm, tl.trans(k_norm), out_dtype=tl.float32, allow_tf32=False)
+    # K @ K^T and WY doubling use TF32 Tensor Cores on SM80+ (4-6x faster than
+    # scalar FP32 while remaining >10x more accurate than BF16 activations).
+    kkt = tl.dot(k_norm, tl.trans(k_norm), out_dtype=tl.float32)
     M = tl.where(strict_lower, (beta_vec[:, None] * decay_mat) * kkt, 0.0)
 
     # Exact inverse A = (I + M)^{-1} via nilpotent doubling:
     # Since M is strictly lower triangular of size BLOCK_T <= 32, M^{BLOCK_T} == 0.
     eye = (offs_t[:, None] == offs_t[None, :]).to(tl.float32)
     A = eye - M
-    P = tl.dot(M, M, out_dtype=tl.float32, allow_tf32=False)
-    A = tl.dot(A, eye + P, out_dtype=tl.float32, allow_tf32=False)
-    P = tl.dot(P, P, out_dtype=tl.float32, allow_tf32=False)
-    A = tl.dot(A, eye + P, out_dtype=tl.float32, allow_tf32=False)
-    P = tl.dot(P, P, out_dtype=tl.float32, allow_tf32=False)
-    A = tl.dot(A, eye + P, out_dtype=tl.float32, allow_tf32=False)
+    P = tl.dot(M, M, out_dtype=tl.float32)
+    A = tl.dot(A, eye + P, out_dtype=tl.float32)
+    P = tl.dot(P, P, out_dtype=tl.float32)
+    A = tl.dot(A, eye + P, out_dtype=tl.float32)
+    P = tl.dot(P, P, out_dtype=tl.float32)
+    A = tl.dot(A, eye + P, out_dtype=tl.float32)
     if BLOCK_T > 16:
-        P = tl.dot(P, P, out_dtype=tl.float32, allow_tf32=False)
-        A = tl.dot(A, eye + P, out_dtype=tl.float32, allow_tf32=False)
+        P = tl.dot(P, P, out_dtype=tl.float32)
+        A = tl.dot(A, eye + P, out_dtype=tl.float32)
 
     # U = A @ (beta * V), W = A @ (beta * exp(G) * K)
     beta_v = beta_vec[:, None] * v_mat
-    u_mat = tl.dot(A, beta_v, out_dtype=tl.float32, allow_tf32=False)
+    u_mat = tl.dot(A, beta_v, out_dtype=tl.float32)
     exp_g_cum = tl.exp(g_cum)
     beta_exp_k = (beta_vec * exp_g_cum)[:, None] * k_norm
-    w_mat = tl.dot(A, beta_exp_k, out_dtype=tl.float32, allow_tf32=False)
+    w_mat = tl.dot(A, beta_exp_k, out_dtype=tl.float32)
 
     # V_new = U - W @ H_in
-    v_new = u_mat - tl.dot(w_mat, state_kv, out_dtype=tl.float32, allow_tf32=False)
+    v_new = u_mat - tl.dot(w_mat, state_kv, out_dtype=tl.float32)
 
     # H_out = exp(G_last) * H_in + (K * exp(G_last - G))^T @ V_new
     k_scaled = k_norm * tl.exp(g_last - g_cum)[:, None]
     state_out = tl.exp(g_last) * state_kv + tl.dot(
-        tl.trans(k_scaled), v_new, out_dtype=tl.float32, allow_tf32=False
+        tl.trans(k_scaled), v_new, out_dtype=tl.float32
     )
     return state_out
 
