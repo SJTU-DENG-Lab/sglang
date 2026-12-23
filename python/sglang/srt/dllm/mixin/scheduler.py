@@ -27,7 +27,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_exec, get_schedule
+from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,7 @@ class SchedulerDllmMixin:
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
         req.dllm_block = None
         self.dllm_manager.paused_rids.discard(req.rid)
+        self.dllm_manager.in_flight_rids.discard(req.rid)
         if req.is_dllm_block_buffer() and req.kv.holds_kv:
             committed = (
                 req.dllm_block_buffer.prefix_len
@@ -135,6 +136,10 @@ class SchedulerDllmMixin:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
+        dllm_mgr = getattr(self, "dllm_manager", None)
+        if dllm_mgr is not None:
+            for req in batch.reqs:
+                dllm_mgr.in_flight_rids.discard(req.rid)
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
@@ -714,13 +719,36 @@ class SchedulerDllmMixin:
         running_batch: ScheduleBatch,
     ) -> None:
         """Process a batch, separating staging and incoming requests."""
+        pp_size = get_parallel().pp_size
+        pp_mb_cap: Optional[int] = None
+        if pp_size > 1:
+            # Spread all active live requests evenly across pp_size micro-batches so
+            # every PP stage stays saturated concurrently (zero pipeline bubble).
+            total_live = sum(
+                1
+                for r in self.dllm_manager.waiting_queue
+                if r.rid not in self.dllm_manager.paused_rids
+                and (
+                    (staging_phase == DllmReqPhase.STAGING_PREFILL and r.is_dllm_prefill())
+                    or (staging_phase != DllmReqPhase.STAGING_PREFILL and not r.is_dllm_prefill())
+                )
+            )
+            pp_mb_cap = max(1, (total_live + pp_size - 1) // pp_size)
+
         staging_reqs = [req for req in batch if req.dllm_phase == staging_phase]
+        if pp_mb_cap is not None and len(staging_reqs) > pp_mb_cap:
+            staging_reqs = staging_reqs[:pp_mb_cap]
         if staging_reqs:
             staging_result = admission.add_staged_reqs(staging_reqs)
             if staging_result != AddReqResult.CONTINUE:
                 return
+            if pp_mb_cap is not None and len(admission.adder.can_run_list) >= pp_mb_cap:
+                return
 
         incoming_reqs = [req for req in batch if req.dllm_phase == incoming_phase]
+        if pp_mb_cap is not None:
+            rem = max(0, pp_mb_cap - len(admission.adder.can_run_list))
+            incoming_reqs = incoming_reqs[:rem]
         if not incoming_reqs:
             return
         # Restore the reservation before a fallback decode spends it.
@@ -787,6 +815,9 @@ class SchedulerDllmMixin:
         new_batch.prefill_stats = PrefillStats.from_adder(
             adder, running_batch.reqs, self.enable_priority_scheduling
         )
+        if get_parallel().pp_size > 1:
+            for req in new_batch.reqs:
+                self.dllm_manager.in_flight_rids.add(req.rid)
 
         return new_batch
 
@@ -799,10 +830,20 @@ class SchedulerDllmMixin:
         """Process incoming DLLM requests with resource allocation and preemption."""
         adder = admission.adder
         unschedulable = None
+        pp_size = get_parallel().pp_size
+        # Under PP>1, split concurrent requests across micro-batches so every PP
+        # stage executes distinct block batches concurrently (near-zero bubble).
+        pp_mb_req_cap = (
+            max(1, (len(reqs) + pp_size - 1) // pp_size)
+            if (pp_size > 1 and len(reqs) > 1)
+            else None
+        )
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(reqs)
         ) as scan:
             for req in reqs:
+                if pp_mb_req_cap is not None and len(adder.can_run_list) >= pp_mb_req_cap:
+                    break
                 if (
                     getattr(self.dllm_config, "block_buffer_enabled", False)
                     and adder.can_run_list
@@ -886,6 +927,7 @@ class DllmManager:
         self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
         self._abort_one = abort
         self.paused_rids: Set[str] = set()
+        self.in_flight_rids: Set[str] = set()
         self.total_steps = 0
         self.total_physical_blocks = 0
         self.total_dummy_blocks = 0
@@ -915,14 +957,19 @@ class DllmManager:
 
     def get_prefill_requests(self) -> List[Req]:
         """Get all prefill requests from waiting queue."""
-        return [req for req in self.waiting_queue if req.is_dllm_prefill()]
+        return [
+            req
+            for req in self.waiting_queue
+            if req.is_dllm_prefill() and req.rid not in self.in_flight_rids
+        ]
 
     def get_decode_requests(self) -> List[Req]:
-        """Skip blocks awaiting handoff or a potentially final result."""
+        """Skip blocks awaiting handoff, in-flight PP micro-batches, or final results."""
         return [
             req
             for req in self.waiting_queue
             if not req.is_dllm_prefill()
+            and req.rid not in self.in_flight_rids
             and (req.dllm_block is None or req.dllm_block.can_launch(req))
         ]
 

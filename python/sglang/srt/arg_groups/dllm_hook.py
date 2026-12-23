@@ -124,9 +124,10 @@ def handle_dllm_inference(server_args: Any):
                 server_args, "_handle_dllm_inference", enable_flexkv=False
             )
 
-    if cfg.pp_size > 1:
+    if cfg.pp_size > 1 and not is_block_causal_or_buffer:
         logger.warning(
-            "Pipeline parallelism is disabled because of using diffusion LLM inference"
+            "Pipeline parallelism is disabled for legacy diffusion LLM inference "
+            "(enable --dllm-scheduler block_buffer or pp for PP>1)"
         )
         declare_resolution(
             server_args,

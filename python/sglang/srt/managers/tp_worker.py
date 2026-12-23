@@ -671,7 +671,19 @@ class TpModelWorker(BaseTpWorker):
         self,
         forward_batch: ForwardBatch,
         batch: Optional[ScheduleBatch] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
+        pp_group = getattr(self, "pp_group", None)
+        if pp_group is not None and not pp_group.is_last_rank:
+            out = self.model_runner.forward(
+                forward_batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+            return GenerationBatchResult(
+                pp_hidden_states_proxy_tensors=out.logits_output,
+                can_run_cuda_graph=out.can_run_graph,
+            )
+
         if batch is not None and get_schedule().launches_before_result:
             return run_dllm_overlap(
                 self.dllm_algorithm, self.model_runner, forward_batch, batch
@@ -684,13 +696,18 @@ class TpModelWorker(BaseTpWorker):
         ):
             algo_states = [req.dllm_algo_state for req in batch.reqs]
 
+        run_kwargs = {}
+        if pp_proxy_tensors is not None:
+            run_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
         (
             logits_output,
             next_token_ids,
             accept_length_per_req_cpu,
             dllm_algo_state,
             can_run_cuda_graph,
-        ) = self.dllm_algorithm.run(self.model_runner, forward_batch, algo_states)
+        ) = self.dllm_algorithm.run(
+            self.model_runner, forward_batch, algo_states, **run_kwargs
+        )
 
         return GenerationBatchResult(
             logits_output=logits_output,
@@ -774,7 +791,9 @@ class TpModelWorker(BaseTpWorker):
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         if self.is_dllm():
-            return self._forward_batch_generation_dllm(forward_batch, batch)
+            return self._forward_batch_generation_dllm(
+                forward_batch, batch, pp_proxy_tensors=pp_proxy_tensors
+            )
 
         # Taken out before the forward: the model and its CUDA graphs only
         # handle the proxy keys they allocate buffers for.

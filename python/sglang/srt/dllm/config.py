@@ -218,9 +218,13 @@ class DllmConfig:
                     f"split_token_id={split_token_id}"
                 )
 
-        max_running_requests = (
-            1 if cfg.max_running_requests is None else cfg.max_running_requests
-        )
+        if cfg.max_running_requests is None:
+            pp_size = max(1, int(getattr(cfg, "pp_size", 1) or 1))
+            max_running_requests = (
+                max(16, pp_size * 4) if (block_buffer_size > 0 or pp_size > 1) else 1
+            )
+        else:
+            max_running_requests = cfg.max_running_requests
 
         algorithm_config = {}
         if cfg.dllm_algorithm_config is not None:

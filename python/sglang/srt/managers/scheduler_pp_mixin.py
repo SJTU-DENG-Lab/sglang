@@ -1409,6 +1409,44 @@ class SchedulerPPMixin:
     def _pp_prepare_tensor_dict(
         self: Scheduler, result: GenerationBatchResult, batch: ScheduleBatch
     ) -> Dict[str, torch.Tensor]:
+        if batch.is_dllm():
+            device = self.device
+            if getattr(batch, "dllm_is_pure_prefill", False) or not result.next_token_ids:
+                # 1-tensor marker: [0] = is_prefill (1)
+                return {
+                    "next_token_ids": torch.tensor(
+                        [-1], dtype=torch.int64, device=device
+                    ),
+                }
+            if getattr(batch.dllm_config, "block_buffer_enabled", False):
+                # Pack all block-buffer outputs into ONE single contiguous int64 tensor
+                # so PP output relay issues 1 NCCL P2P op instead of 6:
+                # [bs, slot_counts(bs), tokens(total_slots*B), packed_flags(total_slots)]
+                # where packed_flags = (active << 17) | (finished << 16) | (post_edit & 0xFFFF)
+                states = result.dllm_algo_state or []
+                bs = len(states)
+                slot_counts = [int(st["finished"].numel()) for st in states]
+                flat_toks = [
+                    tok for req_toks in result.next_token_ids for tok in req_toks
+                ]
+                packed_flags: list[int] = []
+                for st in states:
+                    fin_l = st["finished_cpu"]
+                    pe_l = st["post_edit_steps"].cpu().tolist()
+                    act_l = st["active_mask"].cpu().tolist()
+                    for f_v, p_v, a_v in zip(fin_l, pe_l, act_l):
+                        packed_flags.append(
+                            ((1 if a_v else 0) << 17)
+                            | ((1 if f_v else 0) << 16)
+                            | (int(p_v) & 0xFFFF)
+                        )
+                payload = [bs] + slot_counts + flat_toks + packed_flags
+                return {
+                    "next_token_ids": torch.tensor(
+                        payload, dtype=torch.int64, device=device
+                    ),
+                }
+
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
         }
@@ -1754,6 +1792,64 @@ class SchedulerPPMixin:
                 unified_forward_done=mb_metadata.unified_forward_done,
             )
             return output_result
+
+        if batch.is_dllm():
+            batch.input_ids = None
+            raw = pp_outputs["next_token_ids"].cpu().tolist()
+            if not raw or raw[0] == -1:
+                return GenerationBatchResult(
+                    logits_output=logits_output,
+                    pp_hidden_states_proxy_tensors=None,
+                    next_token_ids=[],
+                    can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
+                    fpm_timing=mb_metadata.fpm_timing,
+                    forward_launch=mb_metadata.forward_launch,
+                    unified_forward_done=mb_metadata.unified_forward_done,
+                )
+            if getattr(batch.dllm_config, "block_buffer_enabled", False):
+                block_size = int(batch.dllm_config.block_size)
+                bs = int(raw[0])
+                slot_counts = [int(x) for x in raw[1 : 1 + bs]]
+                total_slots = sum(slot_counts)
+                tok_start = 1 + bs
+                tok_end = tok_start + total_slots * block_size
+                toks_flat = raw[tok_start:tok_end]
+                flags_flat = raw[tok_end : tok_end + total_slots]
+                device = self.device
+                fin_all = [bool((f >> 16) & 1) for f in flags_flat]
+                pe_all = [int(f & 0xFFFF) for f in flags_flat]
+                act_all = [bool((f >> 17) & 1) for f in flags_flat]
+                fin_t = torch.tensor(fin_all, dtype=torch.bool, device=device)
+                pe_t = torch.tensor(pe_all, dtype=torch.int32, device=device)
+                act_t = torch.tensor(act_all, dtype=torch.bool, device=device)
+                next_tok_lists: list[list[int]] = []
+                new_states: list[dict] = []
+                slot_off = 0
+                for n_slots in slot_counts:
+                    t0 = slot_off * block_size
+                    t1 = (slot_off + n_slots) * block_size
+                    next_tok_lists.append(toks_flat[t0:t1])
+                    sl = slice(slot_off, slot_off + n_slots)
+                    new_states.append(
+                        {
+                            "finished": fin_t[sl],
+                            "finished_cpu": fin_all[sl],
+                            "post_edit_steps": pe_t[sl],
+                            "active_mask": act_t[sl],
+                        }
+                    )
+                    slot_off += n_slots
+                return GenerationBatchResult(
+                    logits_output=logits_output,
+                    pp_hidden_states_proxy_tensors=None,
+                    next_token_ids=next_tok_lists,
+                    accept_length_per_req_cpu=[0] * bs,
+                    dllm_algo_state=new_states,
+                    can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
+                    fpm_timing=mb_metadata.fpm_timing,
+                    forward_launch=mb_metadata.forward_launch,
+                    unified_forward_done=mb_metadata.unified_forward_done,
+                )
 
         next_token_ids = pp_outputs["next_token_ids"].to(torch.int64)
 
