@@ -90,6 +90,40 @@ class TestBlockBufferSession(unittest.TestCase):
         session.activate_next()
         self.assertEqual(len(session.active_block_ids), 2)
 
+    def test_stress_commit_slide_loop(self):
+        session = BlockBufferSession(
+            block_size=2,
+            buffer_size=3,
+            mask_id=3,
+            prompt_tokens=[0, 1],
+            threshold=0.5,
+        )
+        expected_prefix = 2
+        expected_committed = [0, 1]
+        for round_index in range(24):
+            if not session.active_block_ids:
+                block = session.activate_next()
+                self.assertIsNotNone(block)
+                slot = session.buffer.blocks.index(block)
+            else:
+                slot = session.buffer.active_block_indices[0]
+            # Two denoise steps per active front block: unmask then stabilize.
+            session.step({slot: _confident(2, 4 + (round_index % 2), vocab=6)})
+            result = session.step({slot: _confident(2, 4 + (round_index % 2), vocab=6)})
+            self.assertTrue(result.to_cache_block_ids)
+            # Next forward includes TO_CACHE and then retires it.
+            before = len(session.finished_tokens)
+            committed = session.finish_forward()
+            self.assertEqual(len(committed), 1)
+            expected_prefix += 2
+            expected_committed.extend(committed[0])
+            self.assertEqual(session.buffer.prefix_len, expected_prefix)
+            self.assertEqual(session.finished_tokens, expected_committed)
+            self.assertEqual(len(session.finished_tokens), before + 2)
+            self.assertEqual(len(session.buffer.blocks), 3)
+            # DUMMY/TO_CACHE tokens must never leak into committed output.
+            self.assertTrue(all(tok != 3 for tok in session.finished_tokens))
+            self.assertEqual(session.snapshot().dummy_block_indices, (0, 1, 2))
 
 if __name__ == "__main__":
     unittest.main()
