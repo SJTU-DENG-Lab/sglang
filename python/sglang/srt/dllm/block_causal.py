@@ -109,6 +109,34 @@ def block_causal_custom_mask(
     )
 
 
+def batch_block_causal_custom_mask(
+    block_size: int,
+    prefix_lens: Sequence[int],
+    query_lens: Sequence[int],
+    *,
+    dummy_blocks_per_req: Sequence[Iterable[int]] | None = None,
+) -> list[bool]:
+    """Build the flattened FlashInfer custom_mask for a batch of requests."""
+    if len(prefix_lens) != len(query_lens):
+        raise ValueError("prefix_lens and query_lens must have equal length")
+    if dummy_blocks_per_req is None:
+        dummy_blocks_per_req = [() for _ in prefix_lens]
+    if len(dummy_blocks_per_req) != len(prefix_lens):
+        raise ValueError("dummy_blocks_per_req must match the batch size")
+    masks = [
+        block_causal_mask(
+            block_size,
+            int(prefix_len),
+            int(query_len),
+            dummy_blocks=dummy,
+        )
+        for prefix_len, query_len, dummy in zip(
+            prefix_lens, query_lens, dummy_blocks_per_req
+        )
+    ]
+    return flatten_custom_mask(masks)
+
+
 def block_causal_mask_torch(
     block_size: int,
     prefix_len: int,
@@ -131,6 +159,7 @@ def block_causal_mask_torch(
 
 __all__ = [
     "QueryBlock",
+    "batch_block_causal_custom_mask",
     "block_causal_custom_mask",
     "block_causal_mask",
     "block_causal_mask_torch",

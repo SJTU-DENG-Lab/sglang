@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from sglang.srt.dllm.block_causal import (
+    batch_block_causal_custom_mask,
     block_causal_custom_mask,
     block_causal_mask,
     flatten_custom_mask,
@@ -70,6 +71,17 @@ class TestBlockCausalMask(unittest.TestCase):
             block_causal_mask(2, -1, 2)
         with self.assertRaises(ValueError):
             block_causal_mask(2, 0, 2, dummy_blocks=[3])
+
+    def test_batch_custom_mask_layout(self):
+        batch = batch_block_causal_custom_mask(
+            2,
+            prefix_lens=[0, 1],
+            query_lens=[2, 4],
+            dummy_blocks_per_req=[(), (1,)],
+        )
+        m0 = block_causal_mask(2, 0, 2)
+        m1 = block_causal_mask(2, 1, 4, dummy_blocks=[1])
+        self.assertEqual(batch, flatten_custom_mask([m0, m1]))
 
 
 if __name__ == "__main__":
