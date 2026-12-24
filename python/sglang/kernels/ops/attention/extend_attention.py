@@ -2060,22 +2060,22 @@ def _fwd_kernel_dllm_splitkv_stage1(
         NEED_BLK_MASK: tl.constexpr = BLOCK_Q > DLLM_BLOCK_SIZE or (
             DLLM_BLOCK_SIZE % BLOCK_Q != 0
         )
-        for start_n in range(extend_start, cur_block_m_end, BLOCK_N):
-            start_n = tl.multiple_of(start_n, BLOCK_N)
-            mask_n = (start_n + offs_n) < cur_block_m_end
+        for ext_start_n in range(extend_start, cur_block_m_end, BLOCK_N):
+            ext_start_n = tl.multiple_of(ext_start_n, BLOCK_N)
+            mask_n = (ext_start_n + offs_n) < cur_block_m_end
             final_mask = valid_m[:, None] & mask_n[None, :]
             if NEED_BLK_MASK:
                 q_blk = q_rel[:, None] // DLLM_BLOCK_SIZE
-                k_blk = (start_n + offs_n[None, :]) // DLLM_BLOCK_SIZE
+                k_blk = (ext_start_n + offs_n[None, :]) // DLLM_BLOCK_SIZE
                 final_mask &= k_blk <= q_blk
             if SLIDING_WINDOW_SIZE > 0:
                 window_mask = q_rel[:, None] <= (
-                    start_n + offs_n[None, :] + SLIDING_WINDOW_SIZE
+                    ext_start_n + offs_n[None, :] + SLIDING_WINDOW_SIZE
                 )
                 final_mask &= window_mask
 
             offs_k = (
-                (cur_seq_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
+                (cur_seq_extend_start_idx + ext_start_n + offs_n[None, :]) * stride_kbs
                 + cur_kv_head * stride_kh
                 + offs_d[:, None]
             )
@@ -2099,7 +2099,7 @@ def _fwd_kernel_dllm_splitkv_stage1(
             deno = deno * re_scale + tl.sum(p, 1)
 
             offs_v = (
-                (cur_seq_extend_start_idx + start_n + offs_n[:, None]) * stride_vbs
+                (cur_seq_extend_start_idx + ext_start_n + offs_n[:, None]) * stride_vbs
                 + cur_kv_head * stride_vh
                 + offs_dv[None, :]
             )

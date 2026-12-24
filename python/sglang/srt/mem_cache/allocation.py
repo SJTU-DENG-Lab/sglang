@@ -462,7 +462,7 @@ def dllm_zero_write_kv_supported() -> bool:
 def dllm_buffer_write_len(req: Req, extend_len: int, *, is_pure_prefill: bool) -> int:
     """Number of leading tokens in [prefix_len, prefix_len + extend_len) that
     must actually be committed to Paged KV under Zero-Write Active KV."""
-    if is_pure_prefill:
+    if is_pure_prefill or req.extend_end <= req.seqlen:
         return extend_len
     buf = getattr(req, "dllm_block_buffer", None)
     if buf is None:

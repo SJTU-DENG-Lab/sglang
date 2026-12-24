@@ -1354,18 +1354,27 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ):
                     prompt_mask: list[bool] = []
                     horiz_blocks = getattr(batch, "dllm_horiz_blocks", None)
+                    prefill_mask = getattr(batch, "dllm_prefill_row_mask", None)
                     if horiz_blocks is not None:
-                        for _bid, edit_start, _is_tc, is_act, _sidx in horiz_blocks:
-                            if is_act:
+                        for (
+                            (bid, edit_start, _is_tc, is_act, _sidx),
+                            query_len,
+                        ) in zip(horiz_blocks, batch.extend_lens):
+                            if bid == -1:
+                                prompt_mask.extend([True] * query_len)
+                            elif is_act:
                                 prompt_mask.extend(
                                     i < edit_start for i in range(block_size)
                                 )
                             else:
                                 prompt_mask.extend([True] * block_size)
                     else:
-                        for req, prefix_len, query_len in zip(
-                            batch.reqs, batch.prefix_lens, batch.extend_lens
+                        for idx, (req, prefix_len, query_len) in enumerate(
+                            zip(batch.reqs, batch.prefix_lens, batch.extend_lens)
                         ):
+                            if prefill_mask is not None and prefill_mask[idx]:
+                                prompt_mask.extend([True] * query_len)
+                                continue
                             buf = getattr(req, "dllm_block_buffer", None)
                             num_slots = query_len // block_size
                             if buf is not None:

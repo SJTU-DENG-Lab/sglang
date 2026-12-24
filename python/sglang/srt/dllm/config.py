@@ -64,6 +64,23 @@ class DllmConfig:
         )
 
     @property
+    def fastpp_prefill_enabled(self) -> bool:
+        return (
+            self.is_pp_scheduler
+            and self.block_buffer_enabled
+            and self.pp_size > 1
+            and os.environ.get("SGLANG_DLLM_FASTPP_PREFILL", "0") == "1"
+        )
+
+    @property
+    def mixed_piggyback_enabled(self) -> bool:
+        return (
+            self.is_pp_scheduler
+            and self.block_buffer_enabled
+            and os.environ.get("SGLANG_DLLM_MIXED_PIGGYBACK", "0") == "1"
+        )
+
+    @property
     def block_causal_attn_enabled(self) -> bool:
         return self.block_causal_attn or self.block_buffer_enabled
 

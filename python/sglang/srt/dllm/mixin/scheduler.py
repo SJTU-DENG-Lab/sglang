@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Set
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.chunk_policy import PrefillChunkPolicy, allocate_block_chunks
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.dllm.pp_cost_scheduler import OnlineCostAwareScheduler
+from sglang.srt.dllm.pp_cost_scheduler import OnlineCostAwareScheduler, ScheduleRegime
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -74,6 +74,7 @@ class SchedulerDllmMixin:
             self._dllm_cost_scheduler = OnlineCostAwareScheduler(
                 pp_size=max(1, int(getattr(self.server_args, "pp_size", 1) or 1)),
                 block_size=self.dllm_config.block_size,
+                graph_block_buckets=(1, 2, 4, 8, 12, 16, 24, 32, 64),
                 target_step_ms=float(algo_cfg.get("pp_target_step_ms", 25.0)),
                 min_prefill_blocks=int(algo_cfg.get("pp_prefill_min_blocks", 1)),
                 max_prefill_blocks=int(algo_cfg.get("pp_prefill_max_blocks", 16)),
@@ -157,8 +158,19 @@ class SchedulerDllmMixin:
     ):
         dllm_mgr = getattr(self, "dllm_manager", None)
         if dllm_mgr is not None:
-            for req in batch.reqs:
-                dllm_mgr.in_flight_rids.discard(req.rid)
+            fastpp_prefill = bool(
+                getattr(self.dllm_config, "fastpp_prefill_enabled", False)
+            )
+            if getattr(batch, "dllm_is_pure_prefill", False):
+                if not fastpp_prefill:
+                    for req in batch.reqs:
+                        dllm_mgr.in_flight_rids.discard(req.rid)
+            else:
+                prefill_mask = getattr(batch, "dllm_prefill_row_mask", None)
+                for idx, req in enumerate(batch.reqs):
+                    if fastpp_prefill and prefill_mask is not None and prefill_mask[idx]:
+                        continue
+                    dllm_mgr.in_flight_rids.discard(req.rid)
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
@@ -176,8 +188,9 @@ class SchedulerDllmMixin:
                         observed_ms=self._dllm_last_step_ms,
                     )
             for req in batch.reqs:
-                req.dllm_incomplete_ids = array("q")
-                req.dllm_algo_state = None
+                if getattr(req, "dllm_block_buffer", None) is None:
+                    req.dllm_incomplete_ids = array("q")
+                    req.dllm_algo_state = None
             self.metrics_reporter.report_prefill_stats(
                 batch=batch,
                 prefill_stats=batch.prefill_stats,
@@ -418,7 +431,13 @@ class SchedulerDllmMixin:
         release_ops: List[Callable[[], None]] = []
         stream_reqs: List[Req] = []
 
+        prefill_mask = getattr(batch, "dllm_prefill_row_mask", None)
         for idx, req in enumerate(batch.reqs):
+            if prefill_mask is not None and prefill_mask[idx]:
+                if getattr(req, "dllm_block_buffer", None) is None:
+                    req.dllm_incomplete_ids = array("q")
+                    req.dllm_algo_state = None
+                continue
             buf = req.dllm_block_buffer
             assert buf is not None, f"Block buffer missing for request {req.rid}"
             sched_slots = req.dllm_buffer_scheduled_slots or buf.buffer_size
@@ -599,6 +618,12 @@ class SchedulerDllmMixin:
 
         for idx, (req, hb) in enumerate(zip(batch.reqs, horiz_blocks)):
             block_id, _edit_start, was_to_cache, was_active, _slot_idx = hb
+            if block_id == -1:
+                # Piggybacked prefill row inside a mixed (k, d) Horizontal PP wave.
+                if getattr(req, "dllm_block_buffer", None) is None:
+                    req.dllm_incomplete_ids = array("q")
+                    req.dllm_algo_state = None
+                continue
             self.dllm_manager.in_flight_units.discard((req.rid, block_id))
             buf = req.dllm_block_buffer
             assert buf is not None, f"Block buffer missing for request {req.rid}"
@@ -764,6 +789,10 @@ class SchedulerDllmMixin:
         req.dllm_block = None
 
         if req.is_dllm_prefill():
+            if getattr(req, "dllm_pipelined_prefill_end", 0) > 0:
+                # Pipelined FastPP prefill already advanced req.prefix_len on
+                # launch; never regress it with an earlier chunk's extend_end.
+                return
             self.stash_chunked_request(req)
         elif self.dllm_config.requires_separate_context_encoding:
             self._stash_dllm_context(req)
@@ -818,12 +847,182 @@ class SchedulerDllmMixin:
         prefill_reqs = self.dllm_manager.get_prefill_requests()
         if prefill_reqs:
             saved_block_tokens = adder.rem_block_tokens
+            is_pp_sched = getattr(self.dllm_config, "is_pp_scheduler", False)
+            fastpp_prefill = getattr(self.dllm_config, "fastpp_prefill_enabled", False)
+            mixed_piggy = getattr(self.dllm_config, "mixed_piggyback_enabled", False)
+            horiz_pp = getattr(self.dllm_config, "horizontal_pp_enabled", False)
+            cost_sched = getattr(self, "_dllm_cost_scheduler", None)
+            blk = self.dllm_config.block_size
+            pp_size = max(1, get_parallel().pp_size)
+
+            decode_reqs = (
+                self.dllm_manager.get_decode_requests() if mixed_piggy else []
+            )
             if (
-                getattr(self.dllm_config, "is_pp_scheduler", False)
+                mixed_piggy
+                and decode_reqs
+                and cost_sched is not None
+                and adder.rem_block_tokens is not None
+            ):
+                # Shortest-Remaining-Prefill-First (SRPF) prevents short arrivals
+                # (1-2 blocks) from HoL-blocking behind 1k+ long-context prefills.
+                prefill_reqs = sorted(
+                    prefill_reqs,
+                    key=lambda r: max(1, ((r.seqlen // blk) * blk - r.prefix_len) // blk),
+                )
+                head_rem_blocks = max(
+                    1,
+                    ((prefill_reqs[0].seqlen // blk) * blk - prefill_reqs[0].prefix_len)
+                    // blk,
+                )
+                waiting_blocks = sum(
+                    max(1, ((req.seqlen // blk) * blk - req.prefix_len) // blk)
+                    for req in prefill_reqs
+                )
+                ready_decode_staging = [
+                    r
+                    for r in decode_reqs
+                    if r.dllm_phase == DllmReqPhase.STAGING_DECODE
+                    and r.dllm_block_buffer is not None
+                    and not r.finished()
+                    and not getattr(r, "dllm_horiz_draining", False)
+                ]
+                runnable_decode = (
+                    len(ready_decode_staging)
+                    if horiz_pp
+                    else sum(
+                        r.dllm_buffer_runnable_slots() for r in ready_decode_staging
+                    )
+                )
+                busy_stages = min(
+                    pp_size,
+                    len(self.dllm_manager.in_flight_units)
+                    + len(self.dllm_manager.in_flight_rids),
+                )
+                decision = cost_sched.plan(
+                    waiting_prefill_blocks=waiting_blocks,
+                    runnable_decode_blocks=runnable_decode,
+                    busy_pp_stages=busy_stages,
+                    allow_piggyback=True,
+                )
+                short_prefill_cap = int(
+                    self.dllm_config.algorithm_config.get(
+                        "pp_graph_piggyback_max_blocks", 4
+                    )
+                )
+                if (
+                    horiz_pp
+                    and decision.regime == ScheduleRegime.PIGGYBACK_GRAPH
+                    and decision.prefill_blocks > 0
+                    and ready_decode_staging
+                    and head_rem_blocks <= short_prefill_cap
+                ):
+                    # Graph-locked mixed (k, d) piggybacking for short prefills:
+                    # admit 1 block (B tokens) per short prefill req + d horizontal
+                    # decode rows so EVERY row has width B and stays inside Full CG.
+                    short_prefills = [
+                        r
+                        for r in prefill_reqs
+                        if max(1, ((r.seqlen // blk) * blk - r.prefix_len) // blk)
+                        <= short_prefill_cap
+                    ]
+                    k_reqs = min(len(short_prefills), decision.prefill_blocks)
+                    saved_full = running_batch.batch_is_full
+                    admitted_p = 0
+                    for p_req in short_prefills[:k_reqs]:
+                        adder.rem_block_tokens = blk
+                        running_batch.batch_is_full = False
+                        before_n = len(adder.can_run_list)
+                        self._process_batch_by_phase(
+                            admission,
+                            [p_req],
+                            DllmReqPhase.STAGING_PREFILL,
+                            DllmReqPhase.INCOMING_PREFILL,
+                            running_batch=running_batch,
+                        )
+                        if len(adder.can_run_list) > before_n:
+                            admitted_p += 1
+                    running_batch.batch_is_full = saved_full
+                    adder.rem_block_tokens = max(
+                        0, saved_block_tokens - admitted_p * blk
+                    )
+                    if decision.decode_blocks > 0 and adder.rem_block_tokens >= blk:
+                        planned_dec = self._plan_horizontal_pp_decode_reqs(
+                            ready_decode_staging
+                        )[: decision.decode_blocks]
+                        if planned_dec:
+                            admission.add_staged_reqs(planned_dec)
+                    if adder.can_run_list:
+                        return ForwardMode.DLLM_EXTEND
+                    adder.rem_block_tokens = saved_block_tokens
+                elif decision.prefill_blocks > 0:
+                    # Long-context FastPP multi-block prefill + piggybacked decode:
+                    # avoid choking 1k+ prompts through 1-block straws while still
+                    # advancing active decode blocks on the exact same forward pass.
+                    k_blocks = decision.prefill_blocks
+                    if fastpp_prefill and head_rem_blocks > short_prefill_cap:
+                        k_blocks = min(
+                            cost_sched.max_prefill_blocks,
+                            max(
+                                8,
+                                (int(waiting_blocks * 1.25) + pp_size - 1) // pp_size,
+                            ),
+                        )
+                    elif (
+                        fastpp_prefill
+                        and decision.regime == ScheduleRegime.IDLE_CHUNKED_PREFILL
+                    ):
+                        k_blocks = min(
+                            cost_sched.max_prefill_blocks,
+                            max(
+                                k_blocks,
+                                (int(waiting_blocks * 1.25) + pp_size - 1) // pp_size,
+                            ),
+                        )
+                    adder.rem_block_tokens = min(saved_block_tokens, k_blocks * blk)
+                    saved_full = running_batch.batch_is_full
+                    self._process_batch_by_phase(
+                        admission,
+                        prefill_reqs,
+                        DllmReqPhase.STAGING_PREFILL,
+                        DllmReqPhase.INCOMING_PREFILL,
+                        running_batch=running_batch,
+                    )
+                    used_p_tokens = sum(
+                        max(0, r.extend_end - r.prefix_len) for r in adder.can_run_list
+                    )
+                    running_batch.batch_is_full = saved_full
+                    adder.rem_block_tokens = max(0, saved_block_tokens - used_p_tokens)
+                    if (
+                        decision.decode_blocks > 0
+                        and ready_decode_staging
+                        and adder.rem_block_tokens >= blk
+                    ):
+                        if horiz_pp:
+                            planned_dec = self._plan_horizontal_pp_decode_reqs(
+                                ready_decode_staging
+                            )[: decision.decode_blocks]
+                        else:
+                            planned_dec = self._plan_pp_decode_reqs(
+                                ready_decode_staging
+                            )[
+                                : max(
+                                    1,
+                                    decision.decode_blocks
+                                    // max(1, self.dllm_config.block_buffer_size),
+                                )
+                            ]
+                        if planned_dec:
+                            admission.add_staged_reqs(planned_dec)
+                    if adder.can_run_list:
+                        return ForwardMode.DLLM_EXTEND
+                    adder.rem_block_tokens = saved_block_tokens
+
+            if (
+                is_pp_sched
                 and getattr(self, "_dllm_prefill_chunk_policy", None) is not None
                 and adder.rem_block_tokens is not None
             ):
-                blk = self.dllm_config.block_size
                 waiting_blocks = sum(
                     max(1, ((req.seqlen // blk) * blk - req.prefix_len) // blk)
                     for req in prefill_reqs
@@ -831,7 +1030,16 @@ class SchedulerDllmMixin:
                 target_ms = float(
                     self.dllm_config.algorithm_config.get("pp_target_step_ms", 25.0)
                 )
-                if get_parallel().pp_size > 1 or get_parallel().tp_size > 1:
+                if pp_size > 1 and fastpp_prefill:
+                    # FastPP tapered chunked prefill across pp_size pipeline stages:
+                    # front chunks are sized slightly above 1/pp_size so a single long
+                    # prompt fills all PP stages back-to-back in 1 pipeline wave.
+                    max_p = int(
+                        self.dllm_config.algorithm_config.get("pp_prefill_max_blocks", 16)
+                    )
+                    tapered = (int(waiting_blocks * 1.25) + pp_size - 1) // pp_size
+                    prefill_blocks = min(waiting_blocks, max(4, min(max_p, tapered)))
+                elif get_parallel().pp_size > 1 or get_parallel().tp_size > 1:
                     # Deterministic cross-rank chunk budget under PP>1 or TP>1
                     # (never read rank-local wall-clock timing into schedule decisions).
                     fixed_blocks = int(
@@ -1155,13 +1363,39 @@ class SchedulerDllmMixin:
             adder, running_batch.reqs, self.enable_priority_scheduling
         )
         if get_parallel().pp_size > 1:
+            fastpp_prefill = getattr(self.dllm_config, "fastpp_prefill_enabled", False)
+            blk = self.dllm_config.block_size
             horiz_blocks = getattr(new_batch, "dllm_horiz_blocks", None)
-            if horiz_blocks is not None:
-                for req, hb in zip(new_batch.reqs, horiz_blocks):
-                    req.dllm_horiz_last_launched_block_id = hb[0]
-                    self.dllm_manager.in_flight_units.add((req.rid, hb[0]))
-            else:
-                for req in new_batch.reqs:
+            prefill_mask = getattr(new_batch, "dllm_prefill_row_mask", None)
+            for idx, req in enumerate(new_batch.reqs):
+                is_p_row = bool(
+                    new_batch.dllm_is_pure_prefill
+                    or (prefill_mask is not None and prefill_mask[idx])
+                    or (horiz_blocks is not None and horiz_blocks[idx][0] == -1)
+                )
+                if is_p_row:
+                    if fastpp_prefill:
+                        # Intra-request pipelined FastPP prefill: pure causal/block-causal
+                        # prefill chunks have zero L3->L0 sampling dependency, so advance
+                        # req.prefix_len immediately on launch to pipeline Chunk c+1 (or b0)
+                        # on the very next tick behind Chunk c.
+                        full_prefill_end = (req.seqlen // blk) * blk
+                        req.prefix_len = req.extend_end
+                        req.dllm_pipelined_prefill_end = req.extend_end
+                        req.dllm_initialized = True
+                        if req.extend_end >= full_prefill_end:
+                            if req.dllm_block_buffer is None:
+                                req.init_dllm_block_buffer(prompt_len=req.seqlen)
+                            req.dllm_phase = DllmReqPhase.STAGING_DECODE
+                        else:
+                            req.dllm_phase = DllmReqPhase.STAGING_PREFILL
+                    else:
+                        self.dllm_manager.in_flight_rids.add(req.rid)
+                elif horiz_blocks is not None:
+                    hbid = horiz_blocks[idx][0]
+                    req.dllm_horiz_last_launched_block_id = hbid
+                    self.dllm_manager.in_flight_units.add((req.rid, hbid))
+                else:
                     self.dllm_manager.in_flight_rids.add(req.rid)
 
         return new_batch
@@ -1181,6 +1415,7 @@ class SchedulerDllmMixin:
             for req in reqs:
                 if (
                     getattr(self.dllm_config, "block_buffer_enabled", False)
+                    and not getattr(self.dllm_config, "mixed_piggyback_enabled", False)
                     and adder.can_run_list
                     and req.is_dllm_prefill()
                     and any(

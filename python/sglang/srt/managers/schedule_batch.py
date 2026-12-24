@@ -917,11 +917,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens = seq_lens_tensor
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
+        prefill_row_mask: Optional[List[bool]] = None
         if self.is_dllm() and getattr(
             self.dllm_config, "block_causal_attn_enabled", False
         ):
-            self.dllm_is_pure_prefill = bool(reqs) and all(
-                req.extend_end <= req.seqlen for req in reqs
+            prefill_row_mask = [req.extend_end <= req.seqlen for req in reqs]
+            self.dllm_is_pure_prefill = bool(reqs) and all(prefill_row_mask)
+            self.dllm_prefill_row_mask = (
+                prefill_row_mask
+                if (any(prefill_row_mask) and not all(prefill_row_mask))
+                else None
             )
         if self.is_dllm() and getattr(
             self.dllm_config, "block_buffer_enabled", False
@@ -933,25 +938,38 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             to_cache_lens: List[int] = []
             has_any_dummy = False
             all_dummy_trailing = True
+            decode_reqs_in_batch = [
+                r
+                for r, is_p in zip(reqs, prefill_row_mask or [False] * len(reqs))
+                if not is_p
+            ]
             horiz_blocks: Optional[List[tuple[int, int, bool, bool, int]]] = (
                 []
                 if (
                     not self.dllm_is_pure_prefill
-                    and reqs
+                    and decode_reqs_in_batch
                     and all(
                         getattr(r, "dllm_horiz_block_id", None) is not None
-                        for r in reqs
+                        for r in decode_reqs_in_batch
                     )
                 )
                 else None
             )
-            for req, ext_len in zip(reqs, extend_lens):
+            for req, ext_len, is_p in zip(
+                reqs, extend_lens, prefill_row_mask or [False] * len(reqs)
+            ):
                 buf = getattr(req, "dllm_block_buffer", None)
-                if self.dllm_is_pure_prefill or buf is None:
+                if self.dllm_is_pure_prefill or is_p or buf is None:
+                    if horiz_blocks is not None:
+                        # Sentinel (-1, ...) marks a piggybacked prefill row inside a
+                        # mixed (k, d) Horizontal Block-PP wave (not active, writes KV).
+                        horiz_blocks.append((-1, ext_len, True, False, -1))
                     dummy_per_req.append(())
                     active_per_req.append(())
                     valid_lens.append(ext_len)
-                    to_cache_lens.append(ext_len if self.dllm_is_pure_prefill else 0)
+                    to_cache_lens.append(
+                        ext_len if (self.dllm_is_pure_prefill or is_p) else 0
+                    )
                 elif horiz_blocks is not None:
                     hbid = req.dllm_horiz_block_id
                     slot_idx = next(

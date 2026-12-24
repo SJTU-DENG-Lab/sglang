@@ -695,9 +695,13 @@ class TpModelWorker(BaseTpWorker):
             or getattr(self.dllm_algorithm, "uses_per_req_state", False)
         ):
             horiz_blocks = getattr(batch, "dllm_horiz_blocks", None)
+            prefill_mask = getattr(batch, "dllm_prefill_row_mask", None)
             if horiz_blocks is not None:
                 algo_states = []
                 for req, hb in zip(batch.reqs, horiz_blocks):
+                    if hb[0] == -1:
+                        algo_states.append(None)
+                        continue
                     st = req.dllm_horiz_algo_states.get(hb[0])
                     if st is not None and req.output_ids:
                         st = dict(st)
@@ -709,6 +713,11 @@ class TpModelWorker(BaseTpWorker):
                             "committed_token_ids": list(req.output_ids),
                         }
                     algo_states.append(st)
+            elif prefill_mask is not None:
+                algo_states = [
+                    None if is_p else req.dllm_algo_state
+                    for req, is_p in zip(batch.reqs, prefill_mask)
+                ]
             else:
                 algo_states = [req.dllm_algo_state for req in batch.reqs]
 

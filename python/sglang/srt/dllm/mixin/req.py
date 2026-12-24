@@ -42,6 +42,7 @@ class ReqDllmMixin:
         self.dllm_horiz_draining: bool = False
         self.dllm_horiz_algo_states: dict = {}
         self.dllm_horiz_written_to_cache: set[int] = set()
+        self.dllm_pipelined_prefill_end: int = 0
         self.dllm_phase: Optional[DllmReqPhase] = None
         if self.dllm_config is None:
             return
