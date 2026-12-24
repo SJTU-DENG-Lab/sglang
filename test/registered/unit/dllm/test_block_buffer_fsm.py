@@ -247,6 +247,30 @@ class TestBlockBufferEarlyAdmission(unittest.TestCase):
             self.assertEqual(len(buf.blocks), 1)
             self.assertEqual(buf.blocks[0].status, BlockStatus.ACTIVE)
 
+    def test_logits_processor_skips_lm_head_on_dllm_pure_prefill(self):
+        from types import SimpleNamespace
+        from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+        from sglang.srt.model_executor.forward_batch_info import (
+            CaptureHiddenMode,
+            ForwardMode,
+        )
+
+        lp = object.__new__(LogitsProcessor)
+        lp.return_full_logits = True
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("lm_head should not be called during pure prefill")
+
+        lp._get_logits = _boom
+        meta = LogitsMetadata(
+            forward_mode=ForwardMode.DLLM_EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            dllm_is_pure_prefill=True,
+        )
+        out = lp._get_dllm_logits(None, None, meta)
+        self.assertIsNone(out.full_logits)
+        self.assertIsNone(out.next_token_logits)
+
 
 if __name__ == "__main__":
     unittest.main()

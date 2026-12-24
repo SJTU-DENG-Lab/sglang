@@ -552,10 +552,13 @@ class SchedulerDllmMixin:
                 # before its recurrent state is committed to the clean GDN/Conv pool.
                 # Wait for that prompt stub block to commit before speculatively
                 # activating trailing slots so GDN layers see the complete prompt.
+                from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
+
                 has_uncommitted_prompt_stub = bool(
                     (
                         getattr(self, "is_hybrid_ssm", False)
                         or getattr(self.model_config, "is_hybrid_ssm", False)
+                        or uses_ssm_state(self.model_config)
                     )
                     and buf.blocks
                     and buf.blocks[0].editable_start > 0
@@ -745,10 +748,13 @@ class SchedulerDllmMixin:
                         )
                     )
             else:
+                from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
+
                 has_uncommitted_prompt_stub = bool(
                     (
                         getattr(self, "is_hybrid_ssm", False)
                         or getattr(self.model_config, "is_hybrid_ssm", False)
+                        or uses_ssm_state(self.model_config)
                     )
                     and buf.blocks
                     and buf.blocks[0].editable_start > 0
@@ -949,6 +955,10 @@ class SchedulerDllmMixin:
                         for r in prefill_reqs
                         if max(1, ((r.seqlen // blk) * blk - r.prefix_len) // blk)
                         <= short_prefill_cap
+                        and (
+                            not getattr(self.dllm_config, "exact_prompt_prefill", False)
+                            or (r.seqlen - r.prefix_len) >= blk
+                        )
                     ]
                     k_reqs = min(len(short_prefills), decision.prefill_blocks)
                     saved_full = running_batch.batch_is_full
@@ -1017,8 +1027,16 @@ class SchedulerDllmMixin:
                     )
                     running_batch.batch_is_full = saved_full
                     adder.rem_block_tokens = max(0, saved_block_tokens - used_p_tokens)
+                    exact_prefill = getattr(
+                        self.dllm_config, "exact_prompt_prefill", False
+                    )
+                    prefill_aligned = (not exact_prefill) or all(
+                        (r.extend_end - r.prefix_len) % blk == 0
+                        for r in adder.can_run_list
+                    )
                     if (
-                        decision.decode_blocks > 0
+                        prefill_aligned
+                        and decision.decode_blocks > 0
                         and ready_decode_staging
                         and adder.rem_block_tokens >= blk
                     ):
@@ -1268,7 +1286,19 @@ class SchedulerDllmMixin:
         return target
 
     def _try_early_admit_behind_to_cache(self: Scheduler, req: Req) -> bool:
-        """Admit next ACTIVE block behind an already-launched TO_CACHE block (stage-safe)."""
+        """Bubble-aware & prefix-safe Early Admission behind an in-flight TO_CACHE block.
+
+        - When ``buf.num_active == 0`` (e.g. ``BufSz=1`` Clover/LLaDA2): always admit
+          ``b_next`` immediately behind the in-flight ``TO_CACHE`` block (100% clean
+          prefix at every stage, zero stale conditioning, eliminates 4-stage bubble).
+        - When ``buf.num_active > 0`` (``BufSz >= 2``): only admit a shadow block when
+          (1) the PP pipeline actually has bubbles to fill (``total_live < pp_size``),
+          (2) the preceding active block has already populated contiguous KV
+              (``req.kv.kv_allocated_len >= last_act.end``), and
+          (3) the preceding active block has high confidence progress (``>= 0.5``),
+              preventing low-confidence speculative waste and wave-bucket jitter at
+              saturated concurrency (``bs >= pp_size``).
+        """
         if req.finished() or getattr(req, "dllm_horiz_draining", False):
             return False
         buf = getattr(req, "dllm_block_buffer", None)
@@ -1279,6 +1309,33 @@ class SchedulerDllmMixin:
         max_active = int(
             algo_cfg.get("max_active_blocks", self.dllm_config.block_buffer_size)
         )
+        if buf.num_active > 0:
+            pp_size = max(1, get_parallel().pp_size)
+            paused = self.dllm_manager.paused_rids
+            total_live = sum(
+                r.dllm_buffer_runnable_slots()
+                for r in self.dllm_manager.waiting_queue
+                if r.rid not in paused
+                and not r.is_dllm_prefill()
+                and not r.finished()
+                and not getattr(r, "dllm_horiz_draining", False)
+                and r.dllm_block_buffer is not None
+            )
+            if total_live >= pp_size:
+                return False
+            active_blks = [b for b in buf.blocks if b.is_active]
+            last_act = active_blks[-1]
+            min_shadow_progress = float(
+                algo_cfg.get(
+                    "early_admit_shadow_progress",
+                    max(0.5, buf.add_block_threshold),
+                )
+            )
+            if last_act.progress < min_shadow_progress:
+                return False
+            if getattr(req, "kv", None) is not None and req.kv.holds_kv:
+                if req.kv.kv_allocated_len < last_act.end:
+                    return False
         exact_prefill = getattr(self.dllm_config, "exact_prompt_prefill", False)
         ctx_end = (
             self.model_config.context_len
@@ -1401,23 +1458,37 @@ class SchedulerDllmMixin:
         )
 
         candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
+
         is_hybrid_ssm = bool(
             getattr(self, "is_hybrid_ssm", False)
             or getattr(self.model_config, "is_hybrid_ssm", False)
+            or uses_ssm_state(self.model_config)
         )
         if is_hybrid_ssm and candidates:
             # Keep Clover Horizontal PP waves homogeneous between causal TO_CACHE
             # commits (eager) and pure-ACTIVE zero-write preview (Full CUDA Graph).
+            # Coalesce TO_CACHE commits up to a full wave (with bounded max-defer
+            # = pp_size ticks so no request starves) to avoid dispatching tiny bs=1
+            # eager commit waves at high concurrency (bs=16..32).
             tc_cands = [c for c in candidates if c[5].is_to_cache]
             act_cands = [c for c in candidates if not c[5].is_to_cache]
             if tc_cands:
-                # Flush TO_CACHE promptly when no ACTIVE work is ready, when enough
-                # commits accumulated, or when a request has zero active blocks left.
-                any_starved = any(c[4].dllm_block_buffer.num_active == 0 for c in tc_cands)
-                if not act_cands or any_starved or len(tc_cands) >= max(1, wave_cap // 4):
+                tc_target = min(max_wave, max(1, wave_cap))
+                defer_ticks = getattr(self, "_dllm_tc_defer_ticks", 0)
+                max_defer = max(1, pp_size)
+                should_flush_tc = (
+                    not act_cands
+                    or len(tc_cands) >= tc_target
+                    or len(act_cands) < max(1, wave_cap // 2)
+                    or defer_ticks >= max_defer
+                )
+                if should_flush_tc:
+                    self._dllm_tc_defer_ticks = 0
                     candidates = tc_cands
                     wave_cap = min(len(candidates), max_wave)
                 else:
+                    self._dllm_tc_defer_ticks = defer_ticks + 1
                     candidates = act_cands
                     avail_act = min(len(candidates), max_wave)
                     target_act = min(avail_act, raw_wave_cap)
@@ -1429,6 +1500,8 @@ class SchedulerDllmMixin:
                         max_wave=max_wave,
                         buckets=self._get_dllm_cg_buckets(),
                     )
+            else:
+                self._dllm_tc_defer_ticks = 0
         self._dllm_horiz_tick = getattr(self, "_dllm_horiz_tick", 0) + 1
         cur_tick = self._dllm_horiz_tick
         zero_write_active = bool(

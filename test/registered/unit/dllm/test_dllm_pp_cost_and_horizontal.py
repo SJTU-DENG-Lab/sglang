@@ -190,6 +190,91 @@ class TestHorizontalBlockPPPlanner(unittest.TestCase):
             1,
         )
 
+    def test_coalesced_to_cache_wave_batching_policy(self):
+        """Verify hybrid-SSM TO_CACHE commits coalesce into full waves with bounded defer."""
+        from types import SimpleNamespace
+        from sglang.srt.dllm.block_buffer import BlockStatus, DllmBlockBuffer
+        from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
+        from sglang.srt.dllm.mixin.req import DllmReqPhase
+
+        class _MockReq:
+            def __init__(self, rid: str, buf):
+                self.rid = rid
+                self.prefix_len = 64
+                self.output_ids = []
+                self.sampling_params = SimpleNamespace(max_new_tokens=512)
+                self.dllm_phase = DllmReqPhase.STAGING_DECODE
+                self.dllm_block_buffer = buf
+                self.dllm_horiz_draining = False
+                self.dllm_horiz_last_sched_tick = 0
+
+            def finished(self):
+                return False
+
+            def is_dllm_prefill(self):
+                return False
+
+            def dllm_buffer_runnable_slots(self):
+                return 1
+
+        def _make_req(rid: str, to_cache: bool):
+            buf = DllmBlockBuffer.from_prompt(
+                block_size=32, buffer_size=1, prompt_len=64, exact_prompt_prefill=True
+            )
+            b0 = buf.activate_next()
+            if to_cache:
+                buf.update_block(b0.block_id, progress=1.0, commit_ready=True)
+                buf.prepare_to_cache()
+            return _MockReq(rid, buf)
+
+        # Build a minimal mock Scheduler carrying only what _plan_horizontal_pp_decode_reqs reads
+        reqs = [_make_req(f"r{i}", to_cache=(i == 0)) for i in range(16)]
+        mock_sched = SimpleNamespace(
+            dllm_config=SimpleNamespace(
+                block_size=32,
+                block_buffer_size=1,
+                max_running_requests=64,
+                algorithm_config={},
+            ),
+            dllm_manager=SimpleNamespace(
+                in_flight_units=set(),
+                paused_rids=set(),
+                waiting_queue=reqs,
+            ),
+            model_config=SimpleNamespace(is_hybrid_ssm=True, hf_config=None),
+            is_hybrid_ssm=True,
+            _dllm_horiz_saved_prefixes={},
+            _dllm_cached_cg_buckets=(1, 2, 4, 8, 12, 16),
+            _get_dllm_cg_buckets=lambda: (1, 2, 4, 8, 12, 16),
+            _align_wave_to_cg_bucket=SchedulerDllmMixin._align_wave_to_cg_bucket,
+        )
+        # Monkeypatch get_parallel().pp_size = 4 inside scheduler module
+        import sglang.srt.dllm.mixin.scheduler as sched_mod
+
+        orig_get_par = sched_mod.get_parallel
+        sched_mod.get_parallel = lambda: SimpleNamespace(pp_size=4)
+        try:
+            # Tick 1..4: only 1 TO_CACHE out of 16 reqs (wave_cap=4) -> defers TO_CACHE
+            # and dispatches homogeneous pure-ACTIVE Full CG waves of 4 reqs!
+            for tick in range(4):
+                sel = SchedulerDllmMixin._plan_horizontal_pp_decode_reqs(mock_sched, reqs)
+                self.assertEqual(len(sel), 4)
+                self.assertTrue(
+                    all(r.rid != "r0" for r in sel),
+                    f"tick {tick} should keep wave pure-ACTIVE while deferring single TO_CACHE",
+                )
+            # Tick 5 (defer_ticks == pp_size == 4): starvation bound triggers -> flushes TO_CACHE!
+            sel_flush = SchedulerDllmMixin._plan_horizontal_pp_decode_reqs(mock_sched, reqs)
+            self.assertEqual([r.rid for r in sel_flush], ["r0"])
+            self.assertEqual(mock_sched._dllm_tc_defer_ticks, 0)
+            # bs=1: single request in TO_CACHE with zero act_cands -> flushes immediately (0 defer)!
+            one_tc = [_make_req("solo", to_cache=True)]
+            mock_sched.dllm_manager.waiting_queue = one_tc
+            sel_solo = SchedulerDllmMixin._plan_horizontal_pp_decode_reqs(mock_sched, one_tc)
+            self.assertEqual([r.rid for r in sel_solo], ["solo"])
+        finally:
+            sched_mod.get_parallel = orig_get_par
+
 
 if __name__ == "__main__":
     unittest.main()

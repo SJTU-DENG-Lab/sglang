@@ -493,6 +493,9 @@ class LogitsMetadata:
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
 
+    # dLLM pure-prefill batches discard all logits; skip lm_head + TP all-gather.
+    dllm_is_pure_prefill: bool = False
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -563,6 +566,9 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            dllm_is_pure_prefill=bool(
+                getattr(forward_batch, "dllm_is_pure_prefill", False)
+            ),
         )
 
     def compute_dp_attention_metadata(self):
@@ -2121,6 +2127,14 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
     ) -> LogitsProcessorOutput:
         assert self.return_full_logits
+        if (
+            logits_metadata.dllm_is_pure_prefill
+            and logits_metadata.capture_hidden_mode == CaptureHiddenMode.NULL
+        ):
+            return LogitsProcessorOutput(
+                full_logits=None,
+                next_token_logits=None,
+            )
         full_logits = self._get_logits(hidden_states, lm_head, logits_metadata)
         return LogitsProcessorOutput(
             full_logits=full_logits,
