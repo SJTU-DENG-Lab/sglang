@@ -157,7 +157,7 @@ class SchedulerDllmMixin:
             if last_start is not None:
                 self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
                 cost_sched = getattr(self, "_dllm_cost_scheduler", None)
-                if cost_sched is not None and get_parallel().pp_size == 1:
+                if cost_sched is not None and get_parallel().pp_size == 1 and get_parallel().tp_size == 1:
                     blk = self.dllm_config.block_size
                     p_blks = sum(int(x) // blk for x in (batch.extend_lens or ()))
                     cost_sched.observe(
@@ -287,7 +287,7 @@ class SchedulerDllmMixin:
         if last_start is not None:
             self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
             cost_sched = getattr(self, "_dllm_cost_scheduler", None)
-            if cost_sched is not None and get_parallel().pp_size == 1:
+            if cost_sched is not None and get_parallel().pp_size == 1 and get_parallel().tp_size == 1:
                 blk = self.dllm_config.block_size
                 d_blks = sum(int(x) // blk for x in (batch.extend_lens or ()))
                 cost_sched.observe(
@@ -549,7 +549,7 @@ class SchedulerDllmMixin:
         if last_start is not None:
             self._dllm_last_step_ms = (time.perf_counter() - last_start) * 1000.0
             cost_sched = getattr(self, "_dllm_cost_scheduler", None)
-            if cost_sched is not None and get_parallel().pp_size == 1:
+            if cost_sched is not None and get_parallel().pp_size == 1 and get_parallel().tp_size == 1:
                 blk = self.dllm_config.block_size
                 d_blks = sum(int(x) // blk for x in (batch.extend_lens or ()))
                 cost_sched.observe(
@@ -650,9 +650,9 @@ class SchedulerDllmMixin:
                 target_ms = float(
                     self.dllm_config.algorithm_config.get("pp_target_step_ms", 25.0)
                 )
-                if get_parallel().pp_size > 1:
-                    # Deterministic cross-rank chunk budget under PP>1 (never
-                    # read rank-local wall-clock timing into schedule decisions).
+                if get_parallel().pp_size > 1 or get_parallel().tp_size > 1:
+                    # Deterministic cross-rank chunk budget under PP>1 or TP>1
+                    # (never read rank-local wall-clock timing into schedule decisions).
                     fixed_blocks = int(
                         self.dllm_config.algorithm_config.get(
                             "pp_prefill_chunk_blocks",
