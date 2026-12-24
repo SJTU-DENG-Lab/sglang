@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 @cache_once
 def _cta_limits(device_index: int) -> tuple[int, int]:
     props = torch.cuda.get_device_properties(device_index)
-    return props.warp_size, props.max_threads_per_block
+    return props.warp_size, getattr(props, "max_threads_per_block", 1024)
 
 
 def select_single_cta_threads(
