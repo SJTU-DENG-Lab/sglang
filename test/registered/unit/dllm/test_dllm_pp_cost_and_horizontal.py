@@ -158,6 +158,38 @@ class TestHorizontalBlockPPPlanner(unittest.TestCase):
         ring.clear_request(7)
         self.assertEqual(len(ring), 0)
 
+    def test_horizontal_pp_graph_bucket_alignment(self):
+        from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
+
+        buckets = (1, 2, 4, 8, 12, 16, 24, 32, 64)
+        align = SchedulerDllmMixin._align_wave_to_cg_bucket
+
+        # bs=64 steady state: 35 blocks would overflow into bucket 64 (+83% pad) -> snap down to 32 (0% pad)
+        self.assertEqual(
+            align(target=35, avail=44, total_live=140, pp_size=4, max_wave=64, buckets=buckets),
+            32,
+        )
+        # Mid drain: T=36, target=9 with avail=12 -> snap UP to 12 (0% pad), leaving 24 for 8,8,8
+        self.assertEqual(
+            align(target=9, avail=12, total_live=36, pp_size=4, max_wave=64, buckets=buckets),
+            12,
+        )
+        # Same T=36, target=9 with avail=9 (< 12) -> snap DOWN to 8 (0% pad)
+        self.assertEqual(
+            align(target=9, avail=9, total_live=36, pp_size=4, max_wave=64, buckets=buckets),
+            8,
+        )
+        # Final tail: T=3 <= b_hi=4 -> do NOT snap down (finish cleanly in 1 wave)
+        self.assertEqual(
+            align(target=3, avail=3, total_live=3, pp_size=4, max_wave=64, buckets=buckets),
+            3,
+        )
+        # bs=1: target=1 -> exact bucket 1
+        self.assertEqual(
+            align(target=1, avail=1, total_live=4, pp_size=4, max_wave=64, buckets=buckets),
+            1,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

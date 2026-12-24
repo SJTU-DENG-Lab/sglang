@@ -64,6 +64,8 @@ class SchedulerDllmMixin:
         self._dllm_cost_scheduler: Optional[OnlineCostAwareScheduler] = None
         self._dllm_last_step_start_s: Optional[float] = None
         self._dllm_last_step_ms: Optional[float] = None
+        self._dllm_horiz_tick: int = 0
+        self._dllm_prefill_burst_blocks: int = 0
         if self.dllm_config is not None and self.dllm_config.is_pp_scheduler:
             algo_cfg = self.dllm_config.algorithm_config
             self._dllm_prefill_chunk_policy = PrefillChunkPolicy(
@@ -1031,14 +1033,38 @@ class SchedulerDllmMixin:
                     self.dllm_config.algorithm_config.get("pp_target_step_ms", 25.0)
                 )
                 if pp_size > 1 and fastpp_prefill:
-                    # FastPP tapered chunked prefill across pp_size pipeline stages:
-                    # front chunks are sized slightly above 1/pp_size so a single long
-                    # prompt fills all PP stages back-to-back in 1 pipeline wave.
+                    # FastPP chunked prefill across pp_size pipeline stages:
+                    # - For single/few long-context requests (< pp_size reqs), use
+                    #   tapered intra-request chunks (~1.25 * waiting / pp_size) so
+                    #   one long prompt fills all PP stages back-to-back.
+                    # - For multi-request bursts (>= pp_size reqs, e.g. bs=64), latch
+                    #   a balanced wave stride ceil(waiting / pp_size) across the burst
+                    #   to avoid Zeno geometric decay (16,12,9,7,...,1,1,1,1).
                     max_p = int(
                         self.dllm_config.algorithm_config.get("pp_prefill_max_blocks", 16)
                     )
-                    tapered = (int(waiting_blocks * 1.25) + pp_size - 1) // pp_size
-                    prefill_blocks = min(waiting_blocks, max(4, min(max_p, tapered)))
+                    if len(prefill_reqs) >= pp_size:
+                        burst_cap = max(max_p, 24)
+                        want_stride = min(
+                            burst_cap,
+                            max(4, (waiting_blocks + pp_size - 1) // pp_size),
+                        )
+                        # Monotonically latch the peak wave stride as async HTTP/ZMQ
+                        # arrivals land in waiting_queue so an early partial tick
+                        # never locks the whole 64-req burst to tiny 4-block chunks.
+                        self._dllm_prefill_burst_blocks = max(
+                            getattr(self, "_dllm_prefill_burst_blocks", 0),
+                            want_stride,
+                        )
+                        prefill_blocks = min(
+                            waiting_blocks, self._dllm_prefill_burst_blocks
+                        )
+                    else:
+                        self._dllm_prefill_burst_blocks = 0
+                        tapered = (int(waiting_blocks * 1.25) + pp_size - 1) // pp_size
+                        prefill_blocks = min(
+                            waiting_blocks, max(4, min(max_p, tapered))
+                        )
                 elif get_parallel().pp_size > 1 or get_parallel().tp_size > 1:
                     # Deterministic cross-rank chunk budget under PP>1 or TP>1
                     # (never read rank-local wall-clock timing into schedule decisions).
@@ -1081,6 +1107,7 @@ class SchedulerDllmMixin:
             ]
             admission.add_staged_reqs(holders)
         else:
+            self._dllm_prefill_burst_blocks = 0
             decode_reqs = self.dllm_manager.get_decode_requests()
             if getattr(self.dllm_config, "horizontal_pp_enabled", False):
                 decode_reqs = self._plan_horizontal_pp_decode_reqs(decode_reqs)
@@ -1138,18 +1165,97 @@ class SchedulerDllmMixin:
         selected.extend(incoming)
         return selected
 
+    def _get_dllm_cg_buckets(self: Scheduler) -> tuple[int, ...]:
+        """Return sorted captured decode CUDA Graph batch-size buckets (empty if CG disabled)."""
+        cached = getattr(self, "_dllm_cached_cg_buckets", None)
+        if cached is not None:
+            return cached
+        sa = getattr(self, "server_args", None)
+        if sa is not None and getattr(sa, "disable_cuda_graph", False):
+            self._dllm_cached_cg_buckets = ()
+            return ()
+        cg_cfg = None
+        try:
+            cg_cfg = get_exec().graph.cuda_graph_config
+        except Exception:
+            cg_cfg = getattr(sa, "cuda_graph_config", None) if sa is not None else None
+        if cg_cfg is not None:
+            dec_cfg = getattr(cg_cfg, "decode", None)
+            if dec_cfg is not None:
+                backend = getattr(dec_cfg, "backend", None)
+                if backend is not None and str(backend).upper().endswith("DISABLED"):
+                    self._dllm_cached_cg_buckets = ()
+                    return ()
+                bs_list = getattr(dec_cfg, "bs", None)
+                if bs_list:
+                    buckets = tuple(
+                        sorted(set(int(b) for b in bs_list if int(b) > 0))
+                    )
+                    self._dllm_cached_cg_buckets = buckets
+                    logger.info(
+                        "dLLM Horizontal PP Graph-Bucket-Aligned buckets=%s",
+                        list(buckets),
+                    )
+                    return buckets
+        self._dllm_cached_cg_buckets = ()
+        return ()
+
+    @staticmethod
+    def _align_wave_to_cg_bucket(
+        *,
+        target: int,
+        avail: int,
+        total_live: int,
+        pp_size: int,
+        max_wave: int,
+        buckets: tuple[int, ...],
+    ) -> int:
+        """Align horizontal wave width to captured CUDA Graph buckets with zero overflow waste.
+
+        Avoids dispatching awkward slightly-over-bucket waves (e.g. 33..47 blocks
+        padded to bucket 64 = +83% wasted compute) when queued blocks exist:
+        1. Snap UP to ``b_hi`` if ready candidates fill it without starving other stages.
+        2. Else snap DOWN to ``b_lo`` whenever padding waste exceeds 10% and the
+           remaining queue still exceeds ``b_hi`` (leftover blocks coalesce on Tick+1).
+        """
+        if not buckets or target <= 0:
+            return target
+        b_lo = 0
+        b_hi = 0
+        for b in buckets:
+            if b <= target:
+                b_lo = b
+            if b >= target:
+                b_hi = b
+                break
+        if b_hi == 0 or target == b_lo:
+            return target
+        # 1. Try clean snap-UP to b_hi (0% padding, fewer waves, higher GEMM utilization).
+        if (
+            avail >= b_hi
+            and b_hi <= max_wave
+            and (b_hi - target) <= max(4, target // 2)
+            and (total_live - b_hi) >= (pp_size - 1) * max(1, b_lo // 2)
+        ):
+            return b_hi
+        # 2. Else snap-DOWN to b_lo to prevent massive bucket-overflow padding waste
+        #    (only when total_live > b_hi so final draining tail finishes in 1 wave).
+        pad_frac = (b_hi - target) / float(b_hi)
+        if b_lo >= 1 and pad_frac > 0.10 and total_live > b_hi:
+            return b_lo
+        return target
+
     def _plan_horizontal_pp_decode_reqs(
         self: Scheduler, decode_reqs: List[Req]
     ) -> List[Req]:
         """Select 1 runnable block per ready request for Horizontal Block-PP.
 
-        Each request's active blocks ``[b0, b1, ..., b_{R-1}]`` are dispatched
-        in hazard-free frontier round-robin order across consecutive pipeline
-        waves so all ``pp_size`` stages stay saturated even at ``bs=1`` while
-        every wave row has exact uniform width ``1 * B`` for 100% 1D CUDA Graph
-        replay and zero dummy blocks.
+        Uses Graph-Bucket-Aligned wave packing (zero overflow padding without
+        extra CUDA Graph buckets) and Longest-Remaining-First + Frontier-First +
+        Fair LRU priority to eliminate straggler tails across concurrent batches.
         """
         pp_size = max(1, get_parallel().pp_size)
+        blk_sz = self.dllm_config.block_size
         in_flight_units = self.dllm_manager.in_flight_units
         paused = self.dllm_manager.paused_rids
 
@@ -1168,9 +1274,11 @@ class SchedulerDllmMixin:
                 max(self.dllm_config.max_running_requests, pp_size * 16),
             )
         )
-        wave_cap = min(max_wave, max(1, (total_live_blocks + pp_size - 1) // pp_size))
+        raw_wave_cap = min(
+            max_wave, max(1, (total_live_blocks + pp_size - 1) // pp_size)
+        )
 
-        candidates: List[tuple[int, int, Req, object]] = []
+        candidates: List[tuple[int, int, int, int, Req, object]] = []
         incoming: List[Req] = []
         for order_idx, req in enumerate(decode_reqs):
             if req.rid in paused or req.finished() or getattr(req, "dllm_horiz_draining", False):
@@ -1184,27 +1292,63 @@ class SchedulerDllmMixin:
                 ]
                 if not runnable:
                     continue
-                last_bid = req.dllm_horiz_last_launched_block_id
+                # Pure Frontier-First: always pick the earliest runnable block
+                # NOT currently in flight in the PP pipeline.
+                # - At bs=1, while b0 is in stages L0..L3, Ticks 1..3 naturally
+                #   pipeline b1, b2, b3 (100% zero-bubble intra-request PP).
+                # - At bs=16..64, once b0 returns from L3, it runs immediately
+                #   instead of skipping to stale b2/b3 speculative blocks.
                 picked = None
                 for slot_idx, b in runnable:
-                    if b.block_id > last_bid and (req.rid, b.block_id) not in in_flight_units:
+                    if (req.rid, b.block_id) not in in_flight_units:
                         picked = (slot_idx, b)
                         break
-                if picked is None:
-                    slot0, b0 = runnable[0]
-                    if (req.rid, b0.block_id) not in in_flight_units:
-                        picked = (slot0, b0)
                 if picked is not None:
-                    candidates.append((picked[0], order_idx, req, picked[1]))
+                    sp = getattr(req, "sampling_params", None)
+                    max_new = int(getattr(sp, "max_new_tokens", 128) or 128)
+                    in_prog_toks = int(
+                        sum(
+                            b.progress
+                            for b in buf.blocks
+                            if b.is_active or b.is_to_cache
+                        )
+                        * blk_sz
+                    )
+                    rem_toks = max(0, max_new - len(req.output_ids) - in_prog_toks)
+                    # Quantize remaining work into 8-token tiers so lagging/slower
+                    # prompts catch up continuously while equal-tier requests stay
+                    # strictly fair via LRU last_tick.
+                    rem_tier = rem_toks // 8
+                    last_tick = getattr(req, "dllm_horiz_last_sched_tick", 0)
+                    # Frontier-first (slot_idx) ensures speculative trailing blocks
+                    # (b1..b3) of new arrivals NEVER preempt frontier b0 of ongoing
+                    # decode requests; within each depth, LPT (-rem_tier) pulls
+                    # lagging/slower prompts forward and LRU last_tick keeps fairness.
+                    candidates.append(
+                        (picked[0], -rem_tier, last_tick, order_idx, req, picked[1])
+                    )
             else:
                 incoming.append(req)
 
-        # Front-most frontier slots first (slot 0 -> slot 1 -> ...), preserving FCFS within each depth.
-        candidates.sort(key=lambda item: (item[0], item[1]))
+        avail = min(len(candidates), max_wave)
+        target = min(avail, raw_wave_cap)
+        wave_cap = self._align_wave_to_cg_bucket(
+            target=target,
+            avail=avail,
+            total_live=total_live_blocks,
+            pp_size=pp_size,
+            max_wave=max_wave,
+            buckets=self._get_dllm_cg_buckets(),
+        )
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        self._dllm_horiz_tick = getattr(self, "_dllm_horiz_tick", 0) + 1
+        cur_tick = self._dllm_horiz_tick
         selected: List[Req] = []
-        for _slot_idx, _order_idx, req, blk in candidates[:wave_cap]:
+        for _neg_rem, _slot_idx, _lt, _order_idx, req, blk in candidates[:wave_cap]:
             self._dllm_horiz_saved_prefixes[req] = req.prefix_len
             req.dllm_horiz_block_id = blk.block_id
+            req.dllm_horiz_last_sched_tick = cur_tick
             req.prefix_len = blk.start
             req.dllm_buffer_scheduled_slots = 1
             selected.append(req)
@@ -1264,8 +1408,12 @@ class SchedulerDllmMixin:
             getattr(self.dllm_config, "horizontal_pp_enabled", False)
             and staging_phase == DllmReqPhase.STAGING_DECODE
         )
+        is_fastpp_prefill = (
+            getattr(self.dllm_config, "fastpp_prefill_enabled", False)
+            and staging_phase == DllmReqPhase.STAGING_PREFILL
+        )
         pp_mb_cap: Optional[int] = None
-        if pp_size > 1 and not is_horiz_decode:
+        if pp_size > 1 and not is_horiz_decode and not is_fastpp_prefill:
             # Spread all active live requests evenly across pp_size micro-batches so
             # every PP stage stays saturated concurrently (zero pipeline bubble).
             total_live = sum(

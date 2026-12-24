@@ -39,6 +39,7 @@ class ReqDllmMixin:
         self.dllm_buffer_scheduled_slots: Optional[int] = None
         self.dllm_horiz_block_id: Optional[int] = None
         self.dllm_horiz_last_launched_block_id: int = -1
+        self.dllm_horiz_last_sched_tick: int = 0
         self.dllm_horiz_draining: bool = False
         self.dllm_horiz_algo_states: dict = {}
         self.dllm_horiz_written_to_cache: set[int] = set()
