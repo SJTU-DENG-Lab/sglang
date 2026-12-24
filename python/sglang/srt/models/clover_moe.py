@@ -1089,6 +1089,14 @@ class CloverMoeModelLM(nn.Module):
         self.num_fused_shared_experts = self.model.num_fused_shared_experts
         self.enable_shared_expert_fusion = self.model.enable_shared_expert_fusion
 
+    @property
+    def start_layer(self) -> int:
+        return self.model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.end_layer
+
     @torch.no_grad()
     def forward(
         self,

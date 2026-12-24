@@ -973,9 +973,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # no dummy-block mask, no TO_CACHE KV/SSM commit). All other steps fall back
         # cleanly to eager execution.
         if self.is_dllm and self.dllm_config.block_causal_attn_enabled:
-            is_hybrid = getattr(self.model_runner, "is_hybrid", False) or getattr(
-                self.model_runner, "is_hybrid_ssm", False
-            )
+            is_hybrid = getattr(self, "_is_hybrid_ssm", None)
+            if is_hybrid is None:
+                from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
+
+                is_hybrid = bool(
+                    getattr(self.model_runner, "is_hybrid", False)
+                    or getattr(self.model_runner, "is_hybrid_ssm", False)
+                    or uses_ssm_state(self.model_runner.model_config)
+                )
+                self._is_hybrid_ssm = is_hybrid
             if is_hybrid:
                 model_arch = (
                     getattr(self.model_runner.model_config.hf_config, "architectures", None)

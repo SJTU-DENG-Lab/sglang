@@ -33,7 +33,10 @@ class OutputBlocks(msgspec.Struct, frozen=True):
         # A mixed block can already contain the end of the prompt.
         used = (
             0
-            if config.requires_separate_context_encoding
+            if (
+                config.requires_separate_context_encoding
+                or getattr(config, "exact_prompt_prefill", False)
+            )
             else input_tokens % config.block_size
         )
         return cls(width=config.block_size, used=used)
@@ -72,6 +75,12 @@ class DllmStep(msgspec.Struct, frozen=True, kw_only=True):
         causal = separate and start < context_end
         if causal:
             end = context_end
+        elif (
+            not separate
+            and getattr(config, "exact_prompt_prefill", False)
+            and start < committed_end
+        ):
+            end = committed_end
         elif (
             not separate
             and config.block_causal_attn_enabled

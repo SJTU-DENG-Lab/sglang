@@ -1279,12 +1279,20 @@ class SchedulerDllmMixin:
         max_active = int(
             algo_cfg.get("max_active_blocks", self.dllm_config.block_buffer_size)
         )
-        ctx_end = (self.model_config.context_len // blk) * blk
+        exact_prefill = getattr(self.dllm_config, "exact_prompt_prefill", False)
+        ctx_end = (
+            self.model_config.context_len
+            if exact_prefill
+            else (self.model_config.context_len // blk) * blk
+        )
         sp = getattr(req, "sampling_params", None)
         max_new = getattr(sp, "max_new_tokens", None) if sp is not None else None
         if max_new is not None and int(max_new) > 0:
             # Never admit speculative blocks completely past max_new_tokens.
-            sp_end = ((req.seqlen + int(max_new) + blk - 1) // blk) * blk
+            if exact_prefill:
+                sp_end = req.seqlen + ((int(max_new) + blk - 1) // blk) * blk
+            else:
+                sp_end = ((req.seqlen + int(max_new) + blk - 1) // blk) * blk
             max_block_end = min(ctx_end, sp_end)
         else:
             max_block_end = ctx_end
@@ -1610,7 +1618,11 @@ class SchedulerDllmMixin:
                         # prefill chunks have zero L3->L0 sampling dependency, so advance
                         # req.prefix_len immediately on launch to pipeline Chunk c+1 (or b0)
                         # on the very next tick behind Chunk c.
-                        full_prefill_end = (req.seqlen // blk) * blk
+                        full_prefill_end = (
+                            req.seqlen
+                            if getattr(self.dllm_config, "exact_prompt_prefill", False)
+                            else (req.seqlen // blk) * blk
+                        )
                         req.prefix_len = req.extend_end
                         req.dllm_pipelined_prefill_end = req.extend_end
                         req.dllm_initialized = True

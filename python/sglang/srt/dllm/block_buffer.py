@@ -102,6 +102,7 @@ class DllmBlockBuffer:
         add_block_threshold: float = 0.5,
         token_stability_threshold: float = 0.5,
         max_to_cache_shadow_slots: int = 0,
+        exact_prompt_prefill: bool = False,
     ) -> DllmBlockBuffer:
         buf = cls(
             block_size,
@@ -114,6 +115,7 @@ class DllmBlockBuffer:
             prompt_len,
             tail_is_active=tail_is_active,
             tail_editable_start=tail_editable_start,
+            exact_prompt_prefill=exact_prompt_prefill,
         )
         return buf
 
@@ -123,10 +125,32 @@ class DllmBlockBuffer:
         *,
         tail_is_active: bool = False,
         tail_editable_start: int | None = None,
+        exact_prompt_prefill: bool = False,
     ) -> None:
         if prompt_len < 0:
             raise ValueError(f"prompt_len must be non-negative, got {prompt_len}")
         block_size = self.block_size
+        if exact_prompt_prefill:
+            # Official Clover-35B causal prefill covers the entire [0, prompt_len)
+            # prompt (even when prompt_len < block_size or unaligned); every
+            # diffusion block starts cleanly at prompt_len with editable_start=0.
+            blocks: list[BufferBlock] = []
+            next_start = prompt_len
+            while len(blocks) < self.buffer_size:
+                blocks.append(
+                    BufferBlock(
+                        block_id=next_start // block_size,
+                        start=next_start,
+                        end=next_start + block_size,
+                        block_size=block_size,
+                        status=BlockStatus.DUMMY,
+                    )
+                )
+                next_start += block_size
+            self.blocks = blocks
+            self.initialized = True
+            self._check_invariants()
+            return
         padded_len = ((prompt_len + block_size - 1) // block_size) * block_size
         remainder = prompt_len % block_size
 

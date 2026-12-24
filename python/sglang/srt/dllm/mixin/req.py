@@ -51,6 +51,7 @@ class ReqDllmMixin:
         # A retracted request re-encodes its output too.
         if (
             self.dllm_config.requires_separate_context_encoding
+            or getattr(self.dllm_config, "exact_prompt_prefill", False)
             or self.seqlen >= self.dllm_config.block_size
         ):
             self.dllm_phase = DllmReqPhase.INCOMING_PREFILL
@@ -87,6 +88,9 @@ class ReqDllmMixin:
             add_block_threshold=add_block_threshold,
             token_stability_threshold=token_stability_threshold,
             max_to_cache_shadow_slots=shadow_slots,
+            exact_prompt_prefill=getattr(
+                self.dllm_config, "exact_prompt_prefill", False
+            ),
         )
         if self.dllm_block_buffer.num_active == 0:
             self.dllm_block_buffer.activate_next()
@@ -203,8 +207,11 @@ class ReqDllmMixin:
                 self.dllm_phase = DllmReqPhase.STAGING_DECODE
                 return
             full_prefill_end = (
-                self.seqlen // self.dllm_config.block_size
-            ) * self.dllm_config.block_size
+                self.seqlen
+                if getattr(self.dllm_config, "exact_prompt_prefill", False)
+                else (self.seqlen // self.dllm_config.block_size)
+                * self.dllm_config.block_size
+            )
             if self.prefix_len < full_prefill_end:
                 self.dllm_phase = DllmReqPhase.STAGING_PREFILL
             else:
@@ -251,8 +258,11 @@ class ReqDllmMixin:
                 self._sync_buffer_fill_ids()
                 return
             full_prefill_end = (
-                self.seqlen // self.dllm_config.block_size
-            ) * self.dllm_config.block_size
+                self.seqlen
+                if getattr(self.dllm_config, "exact_prompt_prefill", False)
+                else (self.seqlen // self.dllm_config.block_size)
+                * self.dllm_config.block_size
+            )
             if self.dllm_initialized and self.prefix_len >= full_prefill_end:
                 self.init_dllm_block_buffer(prompt_len=self.seqlen)
                 self.dllm_block_offset = self.dllm_block_buffer.prefix_len
@@ -312,6 +322,9 @@ class ReqDllmMixin:
         prefix_len = self.prefix_len
         if self.dllm_config.requires_separate_context_encoding:
             assert prefix_len <= self.dllm_block_offset
+        elif getattr(self.dllm_config, "exact_prompt_prefill", False):
+            if prefix_len > self.dllm_block_offset:
+                self.dllm_block_offset = prefix_len
         else:
             assert prefix_len % self.dllm_config.block_size == 0, (
                 f"Unexpected prefix len: {prefix_len}"

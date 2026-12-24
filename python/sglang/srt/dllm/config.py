@@ -23,6 +23,7 @@ class DllmConfig:
         block_causal_attn: bool = False,
         scheduler_mode: str = "legacy",
         pp_size: int = 1,
+        exact_prompt_prefill: bool = False,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -36,6 +37,7 @@ class DllmConfig:
         self.split_token_id = split_token_id
         self.block_buffer_size = int(block_buffer_size)
         self.block_causal_attn = bool(block_causal_attn)
+        self.exact_prompt_prefill = bool(exact_prompt_prefill)
         if scheduler_mode not in ("legacy", "block_buffer", "pp"):
             raise ValueError(
                 f"dllm_scheduler must be one of legacy|block_buffer|pp, got {scheduler_mode!r}"
@@ -385,4 +387,5 @@ class DllmConfig:
             block_causal_attn=bool(getattr(cfg, "dllm_block_causal_attn", False)),
             scheduler_mode=scheduler_mode,
             pp_size=max(1, int(getattr(cfg, "pp_size", 1) or 1)),
+            exact_prompt_prefill=(arch == "CloverMoeModelLM"),
         )

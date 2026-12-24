@@ -221,6 +221,32 @@ class TestBlockBufferEarlyAdmission(unittest.TestCase):
         self.assertEqual([b.block_id for b in buf.blocks], [3, 4])
         self.assertEqual([b.status for b in buf.blocks], [BlockStatus.ACTIVE, BlockStatus.ACTIVE])
 
+    def test_clover_exact_prompt_prefill_unaligned_and_early_admit(self):
+        # Official Clover prefills exact [0, prompt_len) even when prompt_len < 32
+        # or unaligned; every block starts at prompt_len + k*32 with editable_start=0.
+        for plen in (2, 25, 47, 1785):
+            buf = DllmBlockBuffer.from_prompt(
+                block_size=32,
+                buffer_size=1,
+                prompt_len=plen,
+                add_block_threshold=0.5,
+                max_to_cache_shadow_slots=1,
+                exact_prompt_prefill=True,
+            )
+            self.assertEqual(buf.prefix_len, plen)
+            b0 = buf.activate_next()
+            self.assertEqual((b0.start, b0.end, b0.editable_start), (plen, plen + 32, 0))
+            buf.update_block(b0.block_id, progress=1.0, commit_ready=True)
+            buf.prepare_to_cache()
+            b1 = buf.admit_early_behind_to_cache(max_active=1)
+            self.assertIsNotNone(b1)
+            self.assertEqual((b1.start, b1.end, b1.editable_start), (plen + 32, plen + 64, 0))
+            retired = buf.commit_written_to_cache({b0.block_id})
+            self.assertEqual([b.start for b in retired], [plen])
+            self.assertEqual(buf.prefix_len, plen + 32)
+            self.assertEqual(len(buf.blocks), 1)
+            self.assertEqual(buf.blocks[0].status, BlockStatus.ACTIVE)
+
 
 if __name__ == "__main__":
     unittest.main()

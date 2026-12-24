@@ -72,11 +72,16 @@ class DllmAdmission:
             else:
                 end = len(req.full_untruncated_fill_ids)
         elif self._block_causal and req.is_dllm_prefill():
-            full_prefill_end = (req.seqlen // self._width) * self._width
+            exact_prefill = getattr(self._config, "exact_prompt_prefill", False)
+            full_prefill_end = (
+                req.seqlen
+                if exact_prefill
+                else (req.seqlen // self._width) * self._width
+            )
             if full_prefill_end > 0:
                 width = None
                 end = full_prefill_end
-                align = self._width
+                align = None if exact_prefill else self._width
                 # Avoid mixing a cache-hit decode request into a multi-block
                 # pure-prefill batch; defer it to the next pass when batch is non-empty.
                 if not self.adder.can_run_list:
@@ -175,7 +180,11 @@ class DllmAdmission:
         if req.dllm_incomplete_ids:
             length = len(req.dllm_incomplete_ids)
         elif context or multi_block_prefill or (
-            self._config.block_buffer_enabled and not step.is_prefill
+            self._config.block_buffer_enabled
+            and (
+                not step.is_prefill
+                or getattr(self._config, "exact_prompt_prefill", False)
+            )
         ):
             length = min(length, step.width)
         extend = min(length, limit)
@@ -215,6 +224,8 @@ class DllmAdmission:
         ):
             cap = min(step.width, remaining)
             max_fit = memory.max_extend_tokens(req, limit=cap)
+            if getattr(self._config, "exact_prompt_prefill", False):
+                return max_fit
             return (max_fit // self._width) * self._width
         if remaining < step.width or not memory.can_fit_block(
             req, width=step.width, check_current=self._separate

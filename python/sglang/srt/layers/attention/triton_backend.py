@@ -314,8 +314,11 @@ class TritonAttnBackend(AttentionBackend):
                 self.dllm_block_causal_graph = bool(
                     _dllm_cfg.block_causal_attn_enabled
                 )
+                from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
+
                 is_hybrid_ssm = bool(
                     getattr(model_runner.model_config, "is_hybrid_ssm", False)
+                    or uses_ssm_state(model_runner.model_config)
                 )
                 self.is_hybrid_ssm = is_hybrid_ssm
                 self.dllm_horizontal_pp_graph = bool(_dllm_cfg.horizontal_pp_enabled)
