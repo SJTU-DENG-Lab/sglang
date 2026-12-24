@@ -317,6 +317,7 @@ class TritonAttnBackend(AttentionBackend):
                 is_hybrid_ssm = bool(
                     getattr(model_runner.model_config, "is_hybrid_ssm", False)
                 )
+                self.is_hybrid_ssm = is_hybrid_ssm
                 self.dllm_horizontal_pp_graph = bool(_dllm_cfg.horizontal_pp_enabled)
                 self.dllm_zero_write_graph = bool(
                     _dllm_cfg.block_buffer_enabled
@@ -1420,7 +1421,7 @@ class TritonAttnBackend(AttentionBackend):
         dllm_causal_prefix_lens = None
         if (
             dllm_block_causal
-            and getattr(self.model_config, "is_hybrid_ssm", False)
+            and getattr(self, "is_hybrid_ssm", False)
             and not getattr(forward_batch, "dllm_is_pure_prefill", False)
         ):
             tc_cpu = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
@@ -1663,7 +1664,7 @@ class TritonAttnBackend(AttentionBackend):
             cg_max_prefix = 0
             if os.environ.get("SGLANG_DLLM_CG_SPLIT_KV", "0") == "1":
                 num_q_blks = max(1, int(req_width or blk_sz) // blk_sz)
-                base_ctas_est = bs * max(1, int(self.num_kv_heads)) * num_q_blks
+                base_ctas_est = bs * max(1, int(self.num_kv_head)) * num_q_blks
                 if base_ctas_est <= 64:
                     cg_max_prefix = int(
                         os.environ.get("SGLANG_DLLM_CG_SPLIT_KV_PREFIX", "4096")

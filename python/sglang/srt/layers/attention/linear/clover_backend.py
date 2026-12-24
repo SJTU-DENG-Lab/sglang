@@ -36,7 +36,9 @@ class CloverGDNAttnBackend(GDNAttnBackend):
     def init_cuda_graph_state(self, max_bs, max_num_tokens):
         super().init_cuda_graph_state(max_bs, max_num_tokens)
         req_width = max(1, max_num_tokens // max(1, max_bs))
-        blk_sz = int(getattr(self.model_runner.model_config.hf_config, "block_size", 32) or 32)
+        blk_sz = int(
+            getattr(self._model_runner.model_config.hf_config, "block_size", 32) or 32
+        )
         if req_width < blk_sz or req_width % blk_sz != 0:
             blk_sz = req_width
         slots_per_req = max(1, req_width // blk_sz)
@@ -101,10 +103,12 @@ class CloverGDNAttnBackend(GDNAttnBackend):
             return
         rows_t = torch.tensor(zero_rows, dtype=torch.long, device=cache_indices.device)
         slots = cache_indices.index_select(0, rows_t)
-        slots = slots[slots >= 0]
+        slots = slots[slots >= 0].to(torch.long)
         if slots.numel() == 0:
             return
-        linear_layers = getattr(self.model_runner.model_config.hf_config, "linear_layer_ids", None)
+        linear_layers = getattr(
+            self._model_runner.model_config.hf_config, "linear_layer_ids", None
+        )
         if not linear_layers:
             return
         for lid in linear_layers:
