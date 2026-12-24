@@ -2598,6 +2598,15 @@ def extend_attention_fwd(
                         block_q = s_bm // kv_group_num
                         s_bn, s_nw, s_ns = 64, 4, 2
                         num_q_tiles = triton.cdiv(max_len_extend, block_q)
+                    # SM86/SM89 (RTX 3090/4090) cap opt-in shared memory at 101 KB
+                    # vs A100's 164 KB; halve BN for D=256 so 2-stage pipelining fits.
+                    if (
+                        torch.cuda.get_device_properties(
+                            q_extend.device
+                        ).shared_memory_per_block_optin
+                        < 110000
+                    ):
+                        s_bn = 32
 
                 base_ctas = batch_size * num_kv_heads * num_q_tiles
                 if dllm_num_kv_splits is not None:
