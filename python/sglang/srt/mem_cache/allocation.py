@@ -468,6 +468,14 @@ def dllm_buffer_write_len(req: Req, extend_len: int, *, is_pure_prefill: bool) -
     if buf is None:
         return extend_len
     blk = buf.block_size
+    horiz_bid = getattr(req, "dllm_horiz_block_id", None)
+    if horiz_bid is not None:
+        # In Horizontal Block-PP, every scheduled block writes its Stage-local
+        # transient frontier KV contiguously into req_to_token (allocated once
+        # and reused in-place across denoise steps, then freed on drain) so
+        # newly activated trailing blocks immediately see a contiguous prefix
+        # with zero slot holes and zero cross-GPU KV communication.
+        return blk
     num_slots = extend_len // blk
     to_cache_slots = 0
     for i in range(min(num_slots, len(buf.blocks))):
@@ -858,10 +866,12 @@ def _alloc_extend_loc_with_kv_reuse(
                 fresh_ptr += fresh
             else:
                 parts.append(reused_slice)
-        else:
+        elif fresh > 0:
             parts.append(fresh_slots[fresh_ptr : fresh_ptr + fresh])
             fresh_ptr += fresh
 
+    if not parts:
+        return torch.empty((0,), dtype=reuse_dtype, device=device)
     return torch.cat(parts)
 
 

@@ -301,6 +301,7 @@ class TritonAttnBackend(AttentionBackend):
         self.dllm_block_size = self.dllm_req_width
         self.dllm_block_causal_graph = False
         self.dllm_zero_write_graph = False
+        self.dllm_horizontal_pp_graph = False
         if get_exec().dllm.dllm_algorithm is not None:
             from sglang.srt.dllm.config import DllmConfig
             from sglang.srt.mem_cache.allocation import dllm_zero_write_kv_supported
@@ -311,8 +312,11 @@ class TritonAttnBackend(AttentionBackend):
                 self.dllm_block_causal_graph = bool(
                     _dllm_cfg.block_causal_attn_enabled
                 )
+                self.dllm_horizontal_pp_graph = bool(_dllm_cfg.horizontal_pp_enabled)
                 self.dllm_zero_write_graph = bool(
-                    _dllm_cfg.block_buffer_enabled and dllm_zero_write_kv_supported()
+                    _dllm_cfg.block_buffer_enabled
+                    and dllm_zero_write_kv_supported()
+                    and not self.dllm_horizontal_pp_graph
                 )
         self.target_verify_num_tokens_per_req = model_runner.decode_num_tokens_per_req()
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -1641,6 +1645,7 @@ class TritonAttnBackend(AttentionBackend):
                 dllm_block_causal=self.dllm_block_causal_graph,
                 dllm_block_size=int(self.dllm_block_size or 0),
                 dllm_skip_all_kv_write=self.dllm_zero_write_graph,
+                dllm_has_negative_write_loc=self.dllm_horizontal_pp_graph,
                 dllm_max_prefix_len=0,
             )
         elif forward_mode.is_draft_extend_v2():

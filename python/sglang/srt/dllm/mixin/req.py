@@ -37,6 +37,11 @@ class ReqDllmMixin:
         self.dllm_buffer_written_to_cache: Optional[set[int]] = None
         self.dllm_buffer_pending_checkpoint_end: Optional[int] = None
         self.dllm_buffer_scheduled_slots: Optional[int] = None
+        self.dllm_horiz_block_id: Optional[int] = None
+        self.dllm_horiz_last_launched_block_id: int = -1
+        self.dllm_horiz_draining: bool = False
+        self.dllm_horiz_algo_states: dict = {}
+        self.dllm_horiz_written_to_cache: set[int] = set()
         self.dllm_phase: Optional[DllmReqPhase] = None
         if self.dllm_config is None:
             return
@@ -125,6 +130,15 @@ class ReqDllmMixin:
     def next_dllm_step(self: Req) -> DllmStep:
         if self.is_dllm_block_buffer():
             if self.dllm_block_buffer is not None:
+                horiz_bid = getattr(self, "dllm_horiz_block_id", None)
+                if horiz_bid is not None:
+                    blk_obj = self.dllm_block_buffer.get(horiz_bid)
+                    return DllmStep(
+                        start=blk_obj.start,
+                        end=blk_obj.end,
+                        is_prefill=False,
+                        mode=ForwardMode.DLLM_EXTEND,
+                    )
                 slots = (
                     self.dllm_buffer_scheduled_slots
                     if self.dllm_buffer_scheduled_slots is not None

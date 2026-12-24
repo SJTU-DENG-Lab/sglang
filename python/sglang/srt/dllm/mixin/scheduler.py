@@ -83,6 +83,7 @@ class SchedulerDllmMixin:
         req.dllm_block = None
         self.dllm_manager.paused_rids.discard(req.rid)
         self.dllm_manager.in_flight_rids.discard(req.rid)
+        self.dllm_manager.clear_in_flight_units(req.rid)
         if req.is_dllm_block_buffer() and req.kv.holds_kv:
             committed = (
                 req.dllm_block_buffer.prefix_len
@@ -124,21 +125,30 @@ class SchedulerDllmMixin:
         self._fetch_waiting_reqs()
 
         # Process batches
-        forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
+        self._dllm_horiz_saved_prefixes: dict[Req, int] = {}
+        try:
+            forward_mode = self._process_dllm_batches(
+                adder, running_batch=running_batch
+            )
 
-        can_run_list = adder.can_run_list
-        if not can_run_list:
-            return None
+            can_run_list = adder.can_run_list
+            if not can_run_list:
+                return None
 
-        # Record metrics and update state
-        set_time_batch(can_run_list, "set_forward_entry_time")
-        self._update_state_for_batch(adder)
+            # Record metrics and update state
+            set_time_batch(can_run_list, "set_forward_entry_time")
+            self._update_state_for_batch(adder)
 
-        # Create and prepare batch
-        new_batch = self._create_dllm_batch(
-            can_run_list, forward_mode, adder=adder, running_batch=running_batch
-        )
-        return new_batch
+            # Create and prepare batch
+            new_batch = self._create_dllm_batch(
+                can_run_list, forward_mode, adder=adder, running_batch=running_batch
+            )
+            return new_batch
+        finally:
+            for req, orig_prefix in self._dllm_horiz_saved_prefixes.items():
+                req.prefix_len = orig_prefix
+                req.dllm_horiz_block_id = None
+            self._dllm_horiz_saved_prefixes.clear()
 
     def process_batch_result_dllm(
         self: Scheduler,
@@ -393,6 +403,9 @@ class SchedulerDllmMixin:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ) -> None:
+        if getattr(batch, "dllm_horiz_blocks", None) is not None:
+            self._process_batch_result_dllm_horizontal_pp(batch, result)
+            return
         block_size = self.dllm_config.block_size
         mask_id = self.dllm_config.mask_id
         algo_cfg = self.dllm_config.algorithm_config
@@ -565,6 +578,174 @@ class SchedulerDllmMixin:
             dp_cooperation_info=batch.dp_cooperation_info,
         )
 
+    def _process_batch_result_dllm_horizontal_pp(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ) -> None:
+        """Process one 1-block-per-row Horizontal Block-Granular Async PP wave."""
+        block_size = self.dllm_config.block_size
+        mask_id = self.dllm_config.mask_id
+        algo_cfg = self.dllm_config.algorithm_config
+        max_active = int(
+            algo_cfg.get("max_active_blocks", self.dllm_config.block_buffer_size)
+        )
+        algo_states = result.dllm_algo_state or [None] * batch.batch_size()
+        horiz_blocks = batch.dllm_horiz_blocks
+
+        self.token_to_kv_pool_allocator.free_group_begin()
+        release_ops: List[Callable[[], None]] = []
+        stream_reqs: List[Req] = []
+
+        for idx, (req, hb) in enumerate(zip(batch.reqs, horiz_blocks)):
+            block_id, _edit_start, was_to_cache, was_active, _slot_idx = hb
+            self.dllm_manager.in_flight_units.discard((req.rid, block_id))
+            buf = req.dllm_block_buffer
+            assert buf is not None, f"Block buffer missing for request {req.rid}"
+
+            if req.finished():
+                # Trailing in-flight block from an already-finished request:
+                # free scratch KV and retire only once the final unit drains.
+                if (
+                    getattr(req, "dllm_horiz_draining", False)
+                    and not self.dllm_manager.has_in_flight_units(req.rid)
+                ):
+                    req.dllm_horiz_draining = False
+                    self._free_dllm_buffer_scratch_kv(req, committed_end=buf.prefix_len)
+                    req.dllm_buffer_pending_checkpoint_end = None
+                    req.dllm_algo_state = None
+                    req.dllm_horiz_algo_states.clear()
+                    req.dllm_horiz_written_to_cache.clear()
+                    release_ops.append(
+                        partial(
+                            self.request_retirer.release,
+                            req,
+                            checkpoint=buf.prefix_len > 0,
+                        )
+                    )
+                continue
+
+            updated_flat = result.next_token_ids[idx]
+            state = algo_states[idx]
+            finished_cpu = (
+                state["finished_cpu"] if state is not None else [False]
+            )
+
+            block = next((b for b in buf.blocks if b.block_id == block_id), None)
+            if block is not None and was_active and block.is_active:
+                slot_tokens = updated_flat[:block_size]
+                req.full_untruncated_fill_ids[block.start : block.end] = array(
+                    "q", slot_tokens
+                )
+                done = bool(finished_cpu[0])
+                editable = slot_tokens[block.editable_start :]
+                remaining_masks = sum(1 for tok in editable if tok == mask_id)
+                progress = 1.0 if done else (1.0 - remaining_masks / block_size)
+                buf.update_block(
+                    block_id,
+                    progress=progress,
+                    commit_ready=done,
+                )
+                if state is not None:
+                    req.dllm_horiz_algo_states[block_id] = state
+
+            # Phase 1: mark newly completed leading ACTIVE blocks as TO_CACHE.
+            buf.prepare_to_cache()
+
+            # Phase 2: record completed TO_CACHE write and retire leading committed blocks.
+            if was_to_cache:
+                req.dllm_horiz_written_to_cache.add(block_id)
+            committed_blocks = buf.commit_written_to_cache(
+                req.dllm_horiz_written_to_cache
+            )
+            if committed_blocks:
+                emitted_any = False
+                for blk in committed_blocks:
+                    req.dllm_horiz_written_to_cache.discard(blk.block_id)
+                    req.dllm_horiz_algo_states.pop(blk.block_id, None)
+                    block_tokens = list(
+                        req.full_untruncated_fill_ids[blk.start : blk.end]
+                    )
+                    if blk.end > req.seqlen:
+                        cut = max(0, req.seqlen - blk.start)
+                        new_tokens = block_tokens[cut:]
+                        if new_tokens:
+                            self.metrics_reporter.num_generated_tokens += len(
+                                new_tokens
+                            )
+                            req.output_ids.extend(new_tokens)
+                            self.batch_result_processor._maybe_update_reasoning_tokens(
+                                req, new_tokens
+                            )
+                            req.update_finish_state(new_accepted_len=len(new_tokens))
+                            emitted_any = True
+                    if req.finished():
+                        break
+                if emitted_any:
+                    stream_reqs.append(req)
+                req.dllm_buffer_pending_checkpoint_end = buf.prefix_len
+                req._sync_buffer_fill_ids()
+
+            if (
+                not req.finished()
+                and buf.prefix_len + block_size > self.model_config.context_len
+            ):
+                req.finish_outside_step(
+                    FINISH_LENGTH(
+                        length=len(req.output_ids),
+                        ignored_stop_position=req.ignored_stop_token_len,
+                    )
+                )
+
+            if req.finished():
+                req.dllm_buffer_pending_checkpoint_end = None
+                req.time_stats.set_completion_time()
+                if req not in stream_reqs:
+                    stream_reqs.append(req)
+                if self.dllm_manager.has_in_flight_units(req.rid):
+                    # Defer KV pool release until remaining in-flight blocks drain.
+                    req.dllm_horiz_draining = True
+                else:
+                    self._free_dllm_buffer_scratch_kv(req, committed_end=buf.prefix_len)
+                    req.dllm_algo_state = None
+                    req.dllm_horiz_algo_states.clear()
+                    req.dllm_horiz_written_to_cache.clear()
+                    release_ops.append(
+                        partial(
+                            self.request_retirer.release,
+                            req,
+                            checkpoint=buf.prefix_len > 0,
+                        )
+                    )
+            else:
+                if buf.num_active == 0:
+                    buf.activate_next()
+                    req._sync_buffer_fill_ids()
+                elif buf.num_active < max_active and buf.should_activate_next():
+                    buf.activate_next()
+                    req._sync_buffer_fill_ids()
+
+        if stream_reqs or release_ops:
+            stream_then_release(
+                stream=lambda: (
+                    self.output_streamer.stream_output(
+                        stream_reqs, batch.return_logprob
+                    )
+                    if stream_reqs
+                    else None
+                ),
+                reqs=stream_reqs,
+                release_ops=release_ops,
+            )
+        self.token_to_kv_pool_allocator.free_group_end()
+
+        self.metrics_reporter.report_prefill_stats(
+            batch=batch,
+            prefill_stats=batch.prefill_stats,
+            can_run_cuda_graph=result.can_run_cuda_graph,
+            dp_cooperation_info=batch.dp_cooperation_info,
+        )
+
     def finish_dllm_forward(self: Scheduler, req: Req) -> None:
         """Commit or discard KV after one scheduler-visible dLLM forward."""
         is_buf = getattr(req, "is_dllm_block_buffer", None)
@@ -693,7 +874,9 @@ class SchedulerDllmMixin:
             admission.add_staged_reqs(holders)
         else:
             decode_reqs = self.dllm_manager.get_decode_requests()
-            if getattr(self.dllm_config, "is_pp_scheduler", False):
+            if getattr(self.dllm_config, "horizontal_pp_enabled", False):
+                decode_reqs = self._plan_horizontal_pp_decode_reqs(decode_reqs)
+            elif getattr(self.dllm_config, "is_pp_scheduler", False):
                 decode_reqs = self._plan_pp_decode_reqs(decode_reqs)
             self._process_batch_by_phase(
                 admission,
@@ -747,6 +930,79 @@ class SchedulerDllmMixin:
         selected.extend(incoming)
         return selected
 
+    def _plan_horizontal_pp_decode_reqs(
+        self: Scheduler, decode_reqs: List[Req]
+    ) -> List[Req]:
+        """Select 1 runnable block per ready request for Horizontal Block-PP.
+
+        Each request's active blocks ``[b0, b1, ..., b_{R-1}]`` are dispatched
+        in hazard-free frontier round-robin order across consecutive pipeline
+        waves so all ``pp_size`` stages stay saturated even at ``bs=1`` while
+        every wave row has exact uniform width ``1 * B`` for 100% 1D CUDA Graph
+        replay and zero dummy blocks.
+        """
+        pp_size = max(1, get_parallel().pp_size)
+        in_flight_units = self.dllm_manager.in_flight_units
+        paused = self.dllm_manager.paused_rids
+
+        total_live_blocks = sum(
+            r.dllm_buffer_runnable_slots()
+            for r in self.dllm_manager.waiting_queue
+            if r.rid not in paused
+            and not r.is_dllm_prefill()
+            and not r.finished()
+            and not getattr(r, "dllm_horiz_draining", False)
+            and r.dllm_block_buffer is not None
+        )
+        max_wave = int(
+            self.dllm_config.algorithm_config.get(
+                "pp_max_blocks_per_wave",
+                max(self.dllm_config.max_running_requests, pp_size * 16),
+            )
+        )
+        wave_cap = min(max_wave, max(1, (total_live_blocks + pp_size - 1) // pp_size))
+
+        candidates: List[tuple[int, int, Req, object]] = []
+        incoming: List[Req] = []
+        for order_idx, req in enumerate(decode_reqs):
+            if req.rid in paused or req.finished() or getattr(req, "dllm_horiz_draining", False):
+                continue
+            if req.dllm_phase == DllmReqPhase.STAGING_DECODE and req.dllm_block_buffer is not None:
+                buf = req.dllm_block_buffer
+                runnable = [
+                    (slot_idx, b)
+                    for slot_idx, b in enumerate(buf.blocks)
+                    if b.is_to_cache or b.is_active
+                ]
+                if not runnable:
+                    continue
+                last_bid = req.dllm_horiz_last_launched_block_id
+                picked = None
+                for slot_idx, b in runnable:
+                    if b.block_id > last_bid and (req.rid, b.block_id) not in in_flight_units:
+                        picked = (slot_idx, b)
+                        break
+                if picked is None:
+                    slot0, b0 = runnable[0]
+                    if (req.rid, b0.block_id) not in in_flight_units:
+                        picked = (slot0, b0)
+                if picked is not None:
+                    candidates.append((picked[0], order_idx, req, picked[1]))
+            else:
+                incoming.append(req)
+
+        # Front-most frontier slots first (slot 0 -> slot 1 -> ...), preserving FCFS within each depth.
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        selected: List[Req] = []
+        for _slot_idx, _order_idx, req, blk in candidates[:wave_cap]:
+            self._dllm_horiz_saved_prefixes[req] = req.prefix_len
+            req.dllm_horiz_block_id = blk.block_id
+            req.prefix_len = blk.start
+            req.dllm_buffer_scheduled_slots = 1
+            selected.append(req)
+        selected.extend(incoming)
+        return selected
+
     def _retract_stalled_dllm_request(self: Scheduler) -> None:
         """Free one row only when no outstanding work can make progress."""
         holders = self.dllm_manager.active_holders()
@@ -796,8 +1052,12 @@ class SchedulerDllmMixin:
     ) -> None:
         """Process a batch, separating staging and incoming requests."""
         pp_size = get_parallel().pp_size
+        is_horiz_decode = (
+            getattr(self.dllm_config, "horizontal_pp_enabled", False)
+            and staging_phase == DllmReqPhase.STAGING_DECODE
+        )
         pp_mb_cap: Optional[int] = None
-        if pp_size > 1:
+        if pp_size > 1 and not is_horiz_decode:
             # Spread all active live requests evenly across pp_size micro-batches so
             # every PP stage stays saturated concurrently (zero pipeline bubble).
             total_live = sum(
@@ -817,6 +1077,9 @@ class SchedulerDllmMixin:
         if staging_reqs:
             staging_result = admission.add_staged_reqs(staging_reqs)
             if staging_result != AddReqResult.CONTINUE:
+                return
+            if is_horiz_decode and admission.adder.can_run_list:
+                # Keep horizontal 1-block waves homogeneous so every row matches 1*B CG width.
                 return
             if pp_mb_cap is not None and len(admission.adder.can_run_list) >= pp_mb_cap:
                 return
@@ -892,8 +1155,14 @@ class SchedulerDllmMixin:
             adder, running_batch.reqs, self.enable_priority_scheduling
         )
         if get_parallel().pp_size > 1:
-            for req in new_batch.reqs:
-                self.dllm_manager.in_flight_rids.add(req.rid)
+            horiz_blocks = getattr(new_batch, "dllm_horiz_blocks", None)
+            if horiz_blocks is not None:
+                for req, hb in zip(new_batch.reqs, horiz_blocks):
+                    req.dllm_horiz_last_launched_block_id = hb[0]
+                    self.dllm_manager.in_flight_units.add((req.rid, hb[0]))
+            else:
+                for req in new_batch.reqs:
+                    self.dllm_manager.in_flight_rids.add(req.rid)
 
         return new_batch
 
@@ -994,6 +1263,7 @@ class DllmManager:
         self._abort_one = abort
         self.paused_rids: Set[str] = set()
         self.in_flight_rids: Set[str] = set()
+        self.in_flight_units: Set[tuple[str, int]] = set()
         self.total_steps = 0
         self.total_physical_blocks = 0
         self.total_dummy_blocks = 0
@@ -1004,6 +1274,12 @@ class DllmManager:
 
     def resume_request(self, rid: str) -> None:
         self.paused_rids.discard(rid)
+
+    def has_in_flight_units(self, rid: str) -> bool:
+        return any(r == rid for r, _ in self.in_flight_units)
+
+    def clear_in_flight_units(self, rid: str) -> None:
+        self.in_flight_units = {u for u in self.in_flight_units if u[0] != rid}
 
     def record_step_stats(self, batch: ScheduleBatch, block_size: int) -> None:
         self.total_steps += 1
@@ -1031,6 +1307,20 @@ class DllmManager:
 
     def get_decode_requests(self) -> List[Req]:
         """Skip blocks awaiting handoff, in-flight PP micro-batches, or final results."""
+        horiz = bool(
+            self.dllm_config is not None
+            and getattr(self.dllm_config, "horizontal_pp_enabled", False)
+        )
+        if horiz:
+            return [
+                req
+                for req in self.waiting_queue
+                if not req.is_dllm_prefill()
+                and not req.finished()
+                and not getattr(req, "dllm_horiz_draining", False)
+                and req.rid not in self.in_flight_rids
+                and (req.dllm_block is None or req.dllm_block.can_launch(req))
+            ]
         return [
             req
             for req in self.waiting_queue

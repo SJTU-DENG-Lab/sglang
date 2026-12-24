@@ -694,7 +694,23 @@ class TpModelWorker(BaseTpWorker):
             self.dllm_algorithm.fdfo
             or getattr(self.dllm_algorithm, "uses_per_req_state", False)
         ):
-            algo_states = [req.dllm_algo_state for req in batch.reqs]
+            horiz_blocks = getattr(batch, "dllm_horiz_blocks", None)
+            if horiz_blocks is not None:
+                algo_states = []
+                for req, hb in zip(batch.reqs, horiz_blocks):
+                    st = req.dllm_horiz_algo_states.get(hb[0])
+                    if st is not None and req.output_ids:
+                        st = dict(st)
+                        st["committed_token_ids"] = list(req.output_ids)
+                    elif st is None and req.output_ids:
+                        st = {
+                            "finished": torch.zeros(1, dtype=torch.bool),
+                            "post_edit_steps": torch.zeros(1, dtype=torch.int32),
+                            "committed_token_ids": list(req.output_ids),
+                        }
+                    algo_states.append(st)
+            else:
+                algo_states = [req.dllm_algo_state for req in batch.reqs]
 
         run_kwargs = {}
         if pp_proxy_tensors is not None:

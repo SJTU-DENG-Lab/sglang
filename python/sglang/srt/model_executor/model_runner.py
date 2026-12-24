@@ -1138,6 +1138,10 @@ class ModelRunner:
         if dllm_config is None:
             return 1
         if dllm_config.block_buffer_enabled:
+            if dllm_config.horizontal_pp_enabled:
+                # Horizontal Block-PP schedules exactly 1 block (B tokens) per
+                # microbatch row so every wave hits 1D M*B Full CUDA Graphs.
+                return dllm_config.block_size
             return dllm_config.block_size * max(1, dllm_config.block_buffer_size)
         return dllm_config.block_size
 

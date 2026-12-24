@@ -52,7 +52,15 @@ def handle_dllm_inference(server_args: Any):
             # reads decode.bs directly) to avoid OOM at bs=256.
             cur_max_bs = updated_cg.decode.max_bs
             env_cap_bs = int(os.environ.get("SGLANG_DLLM_CG_MAX_BS", "0") or 0)
-            cap_bs = max(16, env_cap_bs, int(getattr(cfg, "pp_size", 1) or 1) * 4)
+            pp_sz = int(getattr(cfg, "pp_size", 1) or 1)
+            is_horiz_pp = (
+                getattr(cfg, "dllm_scheduler", "legacy") == "pp"
+                and int(getattr(cfg, "dllm_block_buffer_size", 0) or 0) > 1
+                and pp_sz > 1
+                and os.environ.get("SGLANG_DLLM_HORIZONTAL_PP", "0") == "1"
+            )
+            default_cap = max(64, pp_sz * 16) if is_horiz_pp else max(16, pp_sz * 4)
+            cap_bs = max(default_cap, env_cap_bs)
             cur_bs = list(updated_cg.decode.bs or [1, 2, 4, 8, 16])
             capped_bs = [b for b in cur_bs if b <= cap_bs] or [cap_bs]
             if cur_max_bs is None or cur_max_bs > cap_bs or cur_bs != capped_bs:

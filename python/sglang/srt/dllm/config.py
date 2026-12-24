@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -21,6 +22,7 @@ class DllmConfig:
         block_buffer_size: int = 0,
         block_causal_attn: bool = False,
         scheduler_mode: str = "legacy",
+        pp_size: int = 1,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -41,6 +43,7 @@ class DllmConfig:
         if self.block_buffer_size > 0 and scheduler_mode == "legacy":
             scheduler_mode = "block_buffer"
         self.scheduler_mode = scheduler_mode
+        self.pp_size = max(1, int(pp_size))
 
     @property
     def block_buffer_enabled(self) -> bool:
@@ -49,6 +52,16 @@ class DllmConfig:
     @property
     def is_pp_scheduler(self) -> bool:
         return self.scheduler_mode == "pp"
+
+    @property
+    def horizontal_pp_enabled(self) -> bool:
+        return (
+            self.is_pp_scheduler
+            and self.block_buffer_enabled
+            and self.block_buffer_size > 1
+            and self.pp_size > 1
+            and os.environ.get("SGLANG_DLLM_HORIZONTAL_PP", "0") == "1"
+        )
 
     @property
     def block_causal_attn_enabled(self) -> bool:
@@ -311,4 +324,5 @@ class DllmConfig:
             block_buffer_size=block_buffer_size,
             block_causal_attn=bool(getattr(cfg, "dllm_block_causal_attn", False)),
             scheduler_mode=scheduler_mode,
+            pp_size=max(1, int(getattr(cfg, "pp_size", 1) or 1)),
         )

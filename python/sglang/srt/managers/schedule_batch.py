@@ -933,6 +933,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             to_cache_lens: List[int] = []
             has_any_dummy = False
             all_dummy_trailing = True
+            horiz_blocks: Optional[List[tuple[int, int, bool, bool, int]]] = (
+                []
+                if (
+                    not self.dllm_is_pure_prefill
+                    and reqs
+                    and all(
+                        getattr(r, "dllm_horiz_block_id", None) is not None
+                        for r in reqs
+                    )
+                )
+                else None
+            )
             for req, ext_len in zip(reqs, extend_lens):
                 buf = getattr(req, "dllm_block_buffer", None)
                 if self.dllm_is_pure_prefill or buf is None:
@@ -940,6 +952,25 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     active_per_req.append(())
                     valid_lens.append(ext_len)
                     to_cache_lens.append(ext_len if self.dllm_is_pure_prefill else 0)
+                elif horiz_blocks is not None:
+                    hbid = req.dllm_horiz_block_id
+                    slot_idx = next(
+                        i for i, b in enumerate(buf.blocks) if b.block_id == hbid
+                    )
+                    hblk = buf.blocks[slot_idx]
+                    horiz_blocks.append(
+                        (
+                            hblk.block_id,
+                            hblk.editable_start,
+                            hblk.is_to_cache,
+                            hblk.is_active,
+                            slot_idx,
+                        )
+                    )
+                    dummy_per_req.append(())
+                    active_per_req.append((0,) if hblk.is_active else ())
+                    valid_lens.append(blk)
+                    to_cache_lens.append(blk if hblk.is_to_cache else 0)
                 else:
                     num_slots = ext_len // blk
                     dummies = tuple(i for i in buf.dummy_block_indices if i < num_slots)
@@ -962,6 +993,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         else:
                             break
                     to_cache_lens.append(tc_slots * blk)
+            self.dllm_horiz_blocks = horiz_blocks
             self.dllm_dummy_blocks = dummy_per_req
             self.dllm_active_blocks = active_per_req
             self.dllm_valid_extend_lens = (

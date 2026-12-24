@@ -1353,28 +1353,41 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     and not batch.dllm_is_pure_prefill
                 ):
                     prompt_mask: list[bool] = []
-                    for req, prefix_len, query_len in zip(
-                        batch.reqs, batch.prefix_lens, batch.extend_lens
-                    ):
-                        buf = getattr(req, "dllm_block_buffer", None)
-                        num_slots = query_len // block_size
-                        if buf is not None:
-                            for slot_idx in range(num_slots):
-                                blk = buf.blocks[slot_idx]
-                                if blk.is_active:
-                                    prompt_mask.extend(
-                                        i < blk.editable_start for i in range(block_size)
+                    horiz_blocks = getattr(batch, "dllm_horiz_blocks", None)
+                    if horiz_blocks is not None:
+                        for _bid, edit_start, _is_tc, is_act, _sidx in horiz_blocks:
+                            if is_act:
+                                prompt_mask.extend(
+                                    i < edit_start for i in range(block_size)
+                                )
+                            else:
+                                prompt_mask.extend([True] * block_size)
+                    else:
+                        for req, prefix_len, query_len in zip(
+                            batch.reqs, batch.prefix_lens, batch.extend_lens
+                        ):
+                            buf = getattr(req, "dllm_block_buffer", None)
+                            num_slots = query_len // block_size
+                            if buf is not None:
+                                for slot_idx in range(num_slots):
+                                    blk = buf.blocks[slot_idx]
+                                    if blk.is_active:
+                                        prompt_mask.extend(
+                                            i < blk.editable_start
+                                            for i in range(block_size)
+                                        )
+                                    else:
+                                        prompt_mask.extend([True] * block_size)
+                            else:
+                                committed_len = len(req.origin_input_ids) + len(
+                                    req.output_ids
+                                )
+                                prompt_mask.extend(
+                                    pos < committed_len
+                                    for pos in range(
+                                        prefix_len, prefix_len + query_len
                                     )
-                                else:
-                                    prompt_mask.extend([True] * block_size)
-                        else:
-                            committed_len = len(req.origin_input_ids) + len(
-                                req.output_ids
-                            )
-                            prompt_mask.extend(
-                                pos < committed_len
-                                for pos in range(prefix_len, prefix_len + query_len)
-                            )
+                                )
                     ret.dllm_prompt_mask = torch.tensor(
                         prompt_mask, dtype=torch.bool, device=device
                     ).view(-1, block_size)

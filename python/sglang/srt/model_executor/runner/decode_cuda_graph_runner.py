@@ -985,6 +985,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 return False
             if (
                 self.dllm_config.block_buffer_enabled
+                and not self.dllm_config.horizontal_pp_enabled
                 and not getattr(forward_batch, "dllm_skip_all_kv_write", False)
             ):
                 return False
@@ -1196,6 +1197,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         seq_lens = _slot("seq_lens")
         seq_lens_cpu = _slot("seq_lens_cpu")
         out_cache_loc = _slot("out_cache_loc")
+        if self.is_dllm and self.dllm_config.horizontal_pp_enabled:
+            out_cache_loc.fill_(-1)
         positions = _slot("positions")
         encoder_lens = (
             _slot("encoder_lens") if registry.has_slot("encoder_lens") else None
@@ -1876,6 +1879,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_tensors=pp_proxy_tensors,
             skip_slots=staged_slots,
         )
+        if (
+            self.is_dllm
+            and self.dllm_config.horizontal_pp_enabled
+            and padded_num_tokens > raw_num_token
+        ):
+            self.buffers.out_cache_loc[raw_num_token:padded_num_tokens].fill_(-1)
         if self._restage_skip and not staged_slots:
             self._staged_inputs = self._staged_signature(forward_batch)
         if self._skips_prefilled_inputs:
