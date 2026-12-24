@@ -363,6 +363,127 @@ class TestDllmBlockCausalTriton(unittest.TestCase):
         self.assertFalse(torch.isnan(o).any().item())
         self.assertLess((o.float() - ref.float()).abs().max().item(), 2e-2)
 
+    def test_mixed_causal_prefix_and_block_causal_rows_d256(self):
+        """Verify per-row causal_prefix_lens (Clover mixed (k,d) prefill+decode piggyback)."""
+        from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
+
+        torch.manual_seed(99)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        B = 32
+        # Row 0: pure causal prefill (64 tok, prefix 64)
+        # Row 1: pure ACTIVE block-causal preview (32 tok, prefix 96)
+        # Row 2: mixed TO_CACHE (32 tok causal) + ACTIVE (32 tok block-causal)
+        prefix_lens = [64, 96, 32]
+        extend_lens = [64, 32, 64]
+        causal_lens = [64, 0, 32]
+        hq, hkv, d = 16, 2, 256
+        tot_q = sum(extend_lens)
+        tot_p = sum(prefix_lens)
+
+        q = torch.randn((tot_q, hq, d), device=device, dtype=dtype)
+        k = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        v = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        o = torch.zeros_like(q)
+        k_buf = torch.randn((tot_p + 16, hkv, d), device=device, dtype=dtype)
+        v_buf = torch.randn((tot_p + 16, hkv, d), device=device, dtype=dtype)
+        qo_indptr = torch.tensor([0, 64, 96, 160], dtype=torch.int32, device=device)
+        kv_indptr = torch.tensor([0, 64, 160, 192], dtype=torch.int32, device=device)
+        kv_indices = torch.arange(0, tot_p, dtype=torch.int64, device=device)
+        causal_t = torch.tensor(causal_lens, dtype=torch.int32, device=device)
+
+        extend_attention_fwd(
+            q, k, v, o, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices,
+            None, False, None, max(extend_lens), 1.0, 1.0,
+            page_size=1, is_block_causal=True, dllm_block_size=B,
+            causal_prefix_lens=causal_t,
+        )
+
+        # Reference per row
+        scale = d**-0.5
+        kv_group = hq // hkv
+        for i, (P, E, C) in enumerate(zip(prefix_lens, extend_lens, causal_lens)):
+            qs, qe = int(qo_indptr[i]), int(qo_indptr[i + 1])
+            ps, pe = int(kv_indptr[i]), int(kv_indptr[i + 1])
+            qi = q[qs:qe].float()
+            ki = torch.cat([k_buf[kv_indices[ps:pe]], k[qs:qe]], dim=0).float()
+            vi = torch.cat([v_buf[kv_indices[ps:pe]], v[qs:qe]], dim=0).float()
+            ki = ki.repeat_interleave(kv_group, dim=1)
+            vi = vi.repeat_interleave(kv_group, dim=1)
+            scores = torch.einsum("qhd,khd->hqk", qi, ki) * scale
+            q_idx = torch.arange(E, device=device)[:, None]
+            k_ext = torch.arange(E, device=device)[None, :]
+            ext_mask = torch.where(
+                q_idx < C, k_ext <= q_idx, (k_ext // B) <= (q_idx // B)
+            )
+            full_mask = torch.cat(
+                [torch.ones((E, P), dtype=torch.bool, device=device), ext_mask], dim=1
+            )
+            scores = scores.masked_fill(~full_mask[None], float("-inf"))
+            ref_i = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vi)
+            err = (o[qs:qe].float() - ref_i).abs().max().item()
+            self.assertLess(err, 2.5e-2, f"row {i} (P={P}, E={E}, C={C}) err={err}")
+
+    def test_splitkv_4096_cuda_graph_zero_and_long_prefix_d256(self):
+        """Verify Split-KV CG captured with max_prefix_len=4096 works at P=0 and P=4096."""
+        from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
+
+        torch.manual_seed(321)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        bs, P_max, ext, B = 2, 4096, 32, 32
+        hq, hkv, d = 16, 2, 256
+        tot_q = bs * ext
+
+        q = torch.randn((tot_q, hq, d), device=device, dtype=dtype)
+        k = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        v = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        o = torch.zeros_like(q)
+        k_buf = torch.randn((bs * P_max + 32, hkv, d), device=device, dtype=dtype)
+        v_buf = torch.randn((bs * P_max + 32, hkv, d), device=device, dtype=dtype)
+        qo_indptr = torch.tensor([0, ext, 2 * ext], dtype=torch.int32, device=device)
+        kv_indptr = torch.tensor([0, P_max, 2 * P_max], dtype=torch.int32, device=device)
+        kv_indices = torch.arange(0, bs * P_max, dtype=torch.int64, device=device)
+        split_o = torch.empty((tot_q, hq, 32, d), dtype=torch.float32, device=device)
+        split_lse = torch.empty((tot_q, hq, 32), dtype=torch.float32, device=device)
+
+        def call():
+            extend_attention_fwd(
+                q, k, v, o, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices,
+                None, False, None, ext, 1.0, 1.0,
+                page_size=1, is_block_causal=True, dllm_block_size=B,
+                max_prefix_len=P_max,
+                dllm_split_o_buf=split_o, dllm_split_lse_buf=split_lse,
+            )
+
+        call()
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            call()
+
+        # Replay 1: full 4096-token prefix
+        q.normal_()
+        o.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        ref_long = _torch_ref_block_causal_extend(
+            q, k, v, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices, B, page_size=1
+        )
+        self.assertFalse(torch.isnan(o).any().item())
+        self.assertLess((o.float() - ref_long.float()).abs().max().item(), 2.5e-2)
+
+        # Replay 2: prefix_len = 0 (first block / short prompt < 32!)
+        kv_indptr.copy_(torch.tensor([0, 0, 0], dtype=torch.int32, device=device))
+        o.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        ref_zero = _torch_ref_block_causal_extend(
+            q, k, v, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices, B, page_size=1
+        )
+        self.assertFalse(torch.isnan(o).any().item())
+        self.assertLess((o.float() - ref_zero.float()).abs().max().item(), 2.5e-2)
+
     def test_zero_write_kv_store_skip_neg(self):
         from sglang.kernels.ops.kvcache.dllm_kv_store import store_kv_cache_skip_neg
 

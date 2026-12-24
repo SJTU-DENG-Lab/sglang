@@ -745,12 +745,34 @@ class SchedulerDllmMixin:
                         )
                     )
             else:
-                if buf.num_active == 0:
+                has_uncommitted_prompt_stub = bool(
+                    (
+                        getattr(self, "is_hybrid_ssm", False)
+                        or getattr(self.model_config, "is_hybrid_ssm", False)
+                    )
+                    and buf.blocks
+                    and buf.blocks[0].editable_start > 0
+                )
+                if has_uncommitted_prompt_stub:
+                    if buf.num_active == 0 and not buf.to_cache_block_indices:
+                        buf.activate_next()
+                        req._sync_buffer_fill_ids()
+                elif buf.num_active == 0:
                     buf.activate_next()
                     req._sync_buffer_fill_ids()
                 elif buf.num_active < max_active and buf.should_activate_next():
                     buf.activate_next()
                     req._sync_buffer_fill_ids()
+                if (
+                    getattr(self.dllm_config, "early_admit_on_to_cache_enabled", False)
+                    and buf.to_cache_block_indices
+                    and any(
+                        (req.rid, buf.blocks[ti].block_id)
+                        in self.dllm_manager.in_flight_units
+                        for ti in buf.to_cache_block_indices
+                    )
+                ):
+                    self._try_early_admit_behind_to_cache(req)
 
         if stream_reqs or release_ops:
             stream_then_release(
@@ -1245,6 +1267,35 @@ class SchedulerDllmMixin:
             return b_lo
         return target
 
+    def _try_early_admit_behind_to_cache(self: Scheduler, req: Req) -> bool:
+        """Admit next ACTIVE block behind an already-launched TO_CACHE block (stage-safe)."""
+        if req.finished() or getattr(req, "dllm_horiz_draining", False):
+            return False
+        buf = getattr(req, "dllm_block_buffer", None)
+        if buf is None or buf.max_to_cache_shadow_slots <= 0:
+            return False
+        blk = self.dllm_config.block_size
+        algo_cfg = self.dllm_config.algorithm_config
+        max_active = int(
+            algo_cfg.get("max_active_blocks", self.dllm_config.block_buffer_size)
+        )
+        ctx_end = (self.model_config.context_len // blk) * blk
+        sp = getattr(req, "sampling_params", None)
+        max_new = getattr(sp, "max_new_tokens", None) if sp is not None else None
+        if max_new is not None and int(max_new) > 0:
+            # Never admit speculative blocks completely past max_new_tokens.
+            sp_end = ((req.seqlen + int(max_new) + blk - 1) // blk) * blk
+            max_block_end = min(ctx_end, sp_end)
+        else:
+            max_block_end = ctx_end
+        admitted = buf.admit_early_behind_to_cache(
+            max_active=max_active, max_block_end=max_block_end
+        )
+        if admitted is not None:
+            req._sync_buffer_fill_ids()
+            return True
+        return False
+
     def _plan_horizontal_pp_decode_reqs(
         self: Scheduler, decode_reqs: List[Req]
     ) -> List[Req]:
@@ -1342,13 +1393,45 @@ class SchedulerDllmMixin:
         )
 
         candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        is_hybrid_ssm = bool(
+            getattr(self, "is_hybrid_ssm", False)
+            or getattr(self.model_config, "is_hybrid_ssm", False)
+        )
+        if is_hybrid_ssm and candidates:
+            # Keep Clover Horizontal PP waves homogeneous between causal TO_CACHE
+            # commits (eager) and pure-ACTIVE zero-write preview (Full CUDA Graph).
+            tc_cands = [c for c in candidates if c[5].is_to_cache]
+            act_cands = [c for c in candidates if not c[5].is_to_cache]
+            if tc_cands:
+                # Flush TO_CACHE promptly when no ACTIVE work is ready, when enough
+                # commits accumulated, or when a request has zero active blocks left.
+                any_starved = any(c[4].dllm_block_buffer.num_active == 0 for c in tc_cands)
+                if not act_cands or any_starved or len(tc_cands) >= max(1, wave_cap // 4):
+                    candidates = tc_cands
+                    wave_cap = min(len(candidates), max_wave)
+                else:
+                    candidates = act_cands
+                    avail_act = min(len(candidates), max_wave)
+                    target_act = min(avail_act, raw_wave_cap)
+                    wave_cap = self._align_wave_to_cg_bucket(
+                        target=target_act,
+                        avail=avail_act,
+                        total_live=total_live_blocks,
+                        pp_size=pp_size,
+                        max_wave=max_wave,
+                        buckets=self._get_dllm_cg_buckets(),
+                    )
         self._dllm_horiz_tick = getattr(self, "_dllm_horiz_tick", 0) + 1
         cur_tick = self._dllm_horiz_tick
+        zero_write_active = bool(
+            is_hybrid_ssm and self.dllm_config.block_buffer_size == 1
+        )
         selected: List[Req] = []
         for _neg_rem, _slot_idx, _lt, _order_idx, req, blk in candidates[:wave_cap]:
             self._dllm_horiz_saved_prefixes[req] = req.prefix_len
             req.dllm_horiz_block_id = blk.block_id
             req.dllm_horiz_last_sched_tick = cur_tick
+            req.dllm_horiz_zero_write_active = zero_write_active
             req.prefix_len = blk.start
             req.dllm_buffer_scheduled_slots = 1
             selected.append(req)
@@ -1543,6 +1626,15 @@ class SchedulerDllmMixin:
                     hbid = horiz_blocks[idx][0]
                     req.dllm_horiz_last_launched_block_id = hbid
                     self.dllm_manager.in_flight_units.add((req.rid, hbid))
+                    if (
+                        horiz_blocks[idx][2]
+                        and getattr(
+                            self.dllm_config, "early_admit_on_to_cache_enabled", False
+                        )
+                    ):
+                        # b0 (TO_CACHE) has just entered PP stage L0: admit b_next
+                        # so it can enter L0 on Tick+1 right behind b0's cache write.
+                        self._try_early_admit_behind_to_cache(req)
                 else:
                     self.dllm_manager.in_flight_rids.add(req.rid)
 

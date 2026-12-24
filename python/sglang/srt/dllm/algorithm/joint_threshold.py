@@ -16,6 +16,49 @@ from sglang.srt.utils import is_npu
 _is_npu = is_npu()
 
 
+def _sample_with_confidence(
+    logits: torch.Tensor,  # [B, blk, V]
+    *,
+    temperatures: list[float] | None = None,
+    top_ps: list[float] | None = None,
+    top_ks: list[int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Predict tokens and compute T=1 confidence (Clover predict_with_confidence).
+
+    When all rows are greedy (temperature <= 0), executes the fast bitwise-exact
+    argmax path. For stochastic rows (temperature > 0), applies temperature,
+    top_k, and top_p nucleus filtering before multinomial sampling while ALWAYS
+    computing acceptance confidence from the unscaled T=1 post-penalty logits.
+    """
+    probs_t1 = F.softmax(logits.float() if logits.dtype != torch.float32 else logits, dim=-1)
+    if not temperatures or all(t <= 0.0 for t in temperatures):
+        x = torch.argmax(logits, dim=-1)
+        p = torch.gather(probs_t1, dim=-1, index=x.unsqueeze(-1)).squeeze(-1)
+        return x, p.to(logits.dtype) if logits.dtype == torch.float32 else p
+
+    B, blk, V = logits.shape
+    x = torch.argmax(logits, dim=-1)
+    for row_idx in range(B):
+        temp = float(temperatures[row_idx]) if row_idx < len(temperatures) else 0.0
+        if temp <= 0.0:
+            continue
+        row_logits = logits[row_idx].float() / temp
+        top_k = int(top_ks[row_idx]) if (top_ks and row_idx < len(top_ks)) else -1
+        if 0 < top_k < V:
+            cutoff = row_logits.topk(top_k, dim=-1).values[:, -1:]
+            row_logits = row_logits.masked_fill(row_logits < cutoff, float("-inf"))
+        top_p = float(top_ps[row_idx]) if (top_ps and row_idx < len(top_ps)) else 1.0
+        if 0.0 < top_p < 1.0:
+            sorted_logits, order = row_logits.sort(dim=-1, descending=True)
+            sorted_probs = sorted_logits.softmax(dim=-1)
+            remove = (sorted_probs.cumsum(dim=-1) - sorted_probs) > top_p
+            sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+            row_logits = torch.empty_like(row_logits).scatter(-1, order, sorted_logits)
+        x[row_idx] = torch.multinomial(row_logits.softmax(dim=-1), 1).squeeze(-1)
+    p = torch.gather(probs_t1, dim=-1, index=x.unsqueeze(-1)).squeeze(-1)
+    return x, p
+
+
 def joint_threshold_update_step_vectorized(
     input_ids_1d: torch.Tensor,  # [B*blk]
     full_logits_2d: torch.Tensor,  # [B*blk, V]
@@ -28,6 +71,9 @@ def joint_threshold_update_step_vectorized(
     edit_threshold: float,
     max_post_edit_steps: int,
     penalty_lambda: float,
+    temperatures: list[float] | None = None,
+    top_ps: list[float] | None = None,
+    top_ks: list[int] | None = None,
 ):
     """Batched single denoise step for joint-threshold decoding.
 
@@ -55,14 +101,19 @@ def joint_threshold_update_step_vectorized(
             reduce="add",
         )
 
-    # ---------- argmax + confidence ----------
-    # Same ops as the per-row path (argmax over logits, then gather the softmax
-    # probability), just batched: keeps decisions bitwise-aligned with it. On
-    # NPU this also beats a log-domain max+logsumexp variant (fused softmax).
-    x = torch.argmax(logits, dim=-1)
-    p = torch.gather(F.softmax(logits, dim=-1), dim=-1, index=x.unsqueeze(-1)).squeeze(
-        -1
-    )
+    # ---------- argmax/sample + T=1 confidence ----------
+    if temperatures and any(t > 0.0 for t in temperatures):
+        x, p = _sample_with_confidence(
+            logits, temperatures=temperatures, top_ps=top_ps, top_ks=top_ks
+        )
+    else:
+        # Same ops as the per-row path (argmax over logits, then gather the softmax
+        # probability), just batched: keeps decisions bitwise-aligned with it. On
+        # NPU this also beats a log-domain max+logsumexp variant (fused softmax).
+        x = torch.argmax(logits, dim=-1)
+        p = torch.gather(
+            F.softmax(logits, dim=-1), dim=-1, index=x.unsqueeze(-1)
+        ).squeeze(-1)
 
     mask_pos = input_ids.eq(mask_id) & ~prompt_masks
     has_mask = mask_pos.any(dim=1)

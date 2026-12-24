@@ -72,15 +72,21 @@ class DllmBlockBuffer:
         *,
         add_block_threshold: float = 0.5,
         token_stability_threshold: float = 0.5,
+        max_to_cache_shadow_slots: int = 0,
     ) -> None:
         if block_size <= 0:
             raise ValueError(f"block_size must be positive, got {block_size}")
         if buffer_size <= 0:
             raise ValueError(f"buffer_size must be positive, got {buffer_size}")
+        if max_to_cache_shadow_slots < 0:
+            raise ValueError(
+                f"max_to_cache_shadow_slots must be non-negative, got {max_to_cache_shadow_slots}"
+            )
         self.block_size = int(block_size)
         self.buffer_size = int(buffer_size)
         self.add_block_threshold = float(add_block_threshold)
         self.token_stability_threshold = float(token_stability_threshold)
+        self.max_to_cache_shadow_slots = int(max_to_cache_shadow_slots)
         self.blocks: list[BufferBlock] = []
         self.initialized = False
 
@@ -95,12 +101,14 @@ class DllmBlockBuffer:
         tail_editable_start: int | None = None,
         add_block_threshold: float = 0.5,
         token_stability_threshold: float = 0.5,
+        max_to_cache_shadow_slots: int = 0,
     ) -> DllmBlockBuffer:
         buf = cls(
             block_size,
             buffer_size,
             add_block_threshold=add_block_threshold,
             token_stability_threshold=token_stability_threshold,
+            max_to_cache_shadow_slots=max_to_cache_shadow_slots,
         )
         buf.initialize_from_prompt(
             prompt_len,
@@ -300,6 +308,17 @@ class DllmBlockBuffer:
         if block.is_active:
             block.commit_ready = False
 
+    def should_activate_next_ignoring_dummy(self) -> bool:
+        """Readiness check ignoring whether a DUMMY slot currently exists."""
+        active = [b for b in self.blocks if b.is_active]
+        if not active:
+            return True
+        last = active[-1]
+        return (
+            last.progress >= self.add_block_threshold
+            and last.stability >= self.token_stability_threshold
+        )
+
     def should_activate_next(self) -> bool:
         """Conservative readiness check based on the last active block."""
         active = [b for b in self.blocks if b.is_active]
@@ -310,6 +329,53 @@ class DllmBlockBuffer:
             last.progress >= self.add_block_threshold
             and last.stability >= self.token_stability_threshold
         )
+
+    def admit_early_behind_to_cache(
+        self,
+        *,
+        max_active: int,
+        max_block_end: int | None = None,
+    ) -> BufferBlock | None:
+        """Cache-Store Pipelined Early Admission behind an in-flight TO_CACHE block.
+
+        Once a leading TO_CACHE block has been launched into PP stage L0, the
+        next ACTIVE block may enter on the very next tick (stage-by-stage FIFO
+        guarantees zero KV/GDN hazard). Temporarily expands ``len(self.blocks)``
+        by up to ``min(num_to_cache, max_to_cache_shadow_slots)`` while keeping
+        ``num_active <= max_active``.
+        """
+        if self.max_to_cache_shadow_slots <= 0:
+            return None
+        num_tc = len(self.to_cache_block_indices)
+        if num_tc <= 0:
+            return None
+        if self.num_active >= max_active:
+            return None
+        if not self.should_activate_next_ignoring_dummy():
+            return None
+        if any(b.is_dummy for b in self.blocks):
+            return self.activate_next()
+        max_slots = self.buffer_size + min(num_tc, self.max_to_cache_shadow_slots)
+        if len(self.blocks) >= max_slots:
+            return None
+        next_start = self.blocks[-1].end
+        next_end = next_start + self.block_size
+        if max_block_end is not None and next_end > max_block_end:
+            return None
+        blk = BufferBlock(
+            block_id=next_start // self.block_size,
+            start=next_start,
+            end=next_end,
+            block_size=self.block_size,
+            status=BlockStatus.ACTIVE,
+            editable_start=0,
+            commit_ready=False,
+            progress=0.0,
+            stability=1.0,
+        )
+        self.blocks.append(blk)
+        self._check_invariants()
+        return blk
 
     def try_activate_next(self) -> BufferBlock | None:
         if not self.should_activate_next():
@@ -341,23 +407,27 @@ class DllmBlockBuffer:
             front.status = BlockStatus.IN_CACHE
             self.blocks.pop(0)
             committed.append(front)
-            prev_end = self.blocks[-1].end if self.blocks else front.end
-            self.blocks.append(
-                BufferBlock(
-                    block_id=prev_end // self.block_size,
-                    start=prev_end,
-                    end=prev_end + self.block_size,
-                    block_size=self.block_size,
-                    status=BlockStatus.DUMMY,
+            if len(self.blocks) < self.buffer_size:
+                prev_end = self.blocks[-1].end if self.blocks else front.end
+                self.blocks.append(
+                    BufferBlock(
+                        block_id=prev_end // self.block_size,
+                        start=prev_end,
+                        end=prev_end + self.block_size,
+                        block_size=self.block_size,
+                        status=BlockStatus.DUMMY,
+                    )
                 )
-            )
         self._check_invariants()
         return committed
 
     def _check_invariants(self) -> None:
-        if len(self.blocks) != self.buffer_size:
+        num_tc = sum(1 for b in self.blocks if b.is_to_cache)
+        max_slots = self.buffer_size + min(num_tc, self.max_to_cache_shadow_slots)
+        if not (self.buffer_size <= len(self.blocks) <= max_slots):
             raise AssertionError(
-                f"expected {self.buffer_size} slots, got {len(self.blocks)}"
+                f"expected slot count in [{self.buffer_size}, {max_slots}], "
+                f"got {len(self.blocks)}"
             )
         seen_active = False
         seen_dummy = False

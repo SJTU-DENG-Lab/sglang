@@ -41,6 +41,7 @@ class ReqDllmMixin:
         self.dllm_horiz_last_launched_block_id: int = -1
         self.dllm_horiz_last_sched_tick: int = 0
         self.dllm_horiz_draining: bool = False
+        self.dllm_horiz_zero_write_active: bool = False
         self.dllm_horiz_algo_states: dict = {}
         self.dllm_horiz_written_to_cache: set[int] = set()
         self.dllm_pipelined_prefill_end: int = 0
@@ -74,12 +75,18 @@ class ReqDllmMixin:
         token_stability_threshold = float(
             algo_cfg.get("token_stability_threshold", 0.5)
         )
+        shadow_slots = (
+            1
+            if getattr(self.dllm_config, "early_admit_on_to_cache_enabled", False)
+            else 0
+        )
         self.dllm_block_buffer = DllmBlockBuffer.from_prompt(
             self.dllm_config.block_size,
             self.dllm_config.block_buffer_size,
             prompt_len,
             add_block_threshold=add_block_threshold,
             token_stability_threshold=token_stability_threshold,
+            max_to_cache_shadow_slots=shadow_slots,
         )
         if self.dllm_block_buffer.num_active == 0:
             self.dllm_block_buffer.activate_next()
@@ -108,7 +115,7 @@ class ReqDllmMixin:
         if buf is None:
             return 1
         runnable = len(buf.to_cache_block_indices) + len(buf.active_block_indices)
-        return max(1, min(runnable, buf.buffer_size))
+        return max(1, min(runnable, len(buf.blocks)))
 
     def is_dllm_prefill(self: Req) -> bool:
         return self.dllm_phase in [

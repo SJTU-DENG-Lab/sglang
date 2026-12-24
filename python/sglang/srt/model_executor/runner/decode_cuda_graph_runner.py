@@ -973,10 +973,25 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # no dummy-block mask, no TO_CACHE KV/SSM commit). All other steps fall back
         # cleanly to eager execution.
         if self.is_dllm and self.dllm_config.block_causal_attn_enabled:
-            if getattr(self.model_runner, "is_hybrid", False) or getattr(
+            is_hybrid = getattr(self.model_runner, "is_hybrid", False) or getattr(
                 self.model_runner, "is_hybrid_ssm", False
-            ):
-                return False
+            )
+            if is_hybrid:
+                model_arch = (
+                    getattr(self.model_runner.model_config.hf_config, "architectures", None)
+                    or [""]
+                )[0]
+                if model_arch != "CloverMoeModelLM":
+                    return False
+                # Clover CUDA Graphs capture pure-ACTIVE zero-write BD-GDN preview only;
+                # TO_CACHE causal commits & prefill chunks fall back cleanly to eager.
+                to_cache_cpu = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
+                if to_cache_cpu is not None and any(int(tc) > 0 for tc in to_cache_cpu):
+                    return False
+                if getattr(forward_batch, "mamba_track_mask", None) is not None:
+                    return False
+                if getattr(forward_batch, "dllm_pp_block_meta", None) is not None:
+                    return False
             if getattr(forward_batch, "dllm_is_pure_prefill", False):
                 return False
             if getattr(forward_batch, "dllm_block_causal_mask", None) is not None:

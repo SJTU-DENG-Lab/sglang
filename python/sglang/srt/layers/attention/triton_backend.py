@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -191,6 +192,7 @@ class ForwardMetadata:
     dllm_skip_all_kv_write: bool = False
     dllm_has_negative_write_loc: bool = False
     dllm_max_prefix_len: int = 0
+    dllm_causal_prefix_lens: Optional[torch.Tensor] = None
 
     @property
     def swa_out_cache_loc(self) -> Optional[torch.Tensor]:
@@ -312,11 +314,14 @@ class TritonAttnBackend(AttentionBackend):
                 self.dllm_block_causal_graph = bool(
                     _dllm_cfg.block_causal_attn_enabled
                 )
+                is_hybrid_ssm = bool(
+                    getattr(model_runner.model_config, "is_hybrid_ssm", False)
+                )
                 self.dllm_horizontal_pp_graph = bool(_dllm_cfg.horizontal_pp_enabled)
                 self.dllm_zero_write_graph = bool(
                     _dllm_cfg.block_buffer_enabled
                     and dllm_zero_write_kv_supported()
-                    and not self.dllm_horizontal_pp_graph
+                    and (is_hybrid_ssm or not self.dllm_horizontal_pp_graph)
                 )
         self.target_verify_num_tokens_per_req = model_runner.decode_num_tokens_per_req()
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -1412,6 +1417,23 @@ class TritonAttnBackend(AttentionBackend):
             pre_cpu = forward_batch.extend_prefix_lens_cpu
             if len(pre_cpu) > 0:
                 dllm_max_prefix_len = int(max(pre_cpu))
+        dllm_causal_prefix_lens = None
+        if (
+            dllm_block_causal
+            and getattr(self.model_config, "is_hybrid_ssm", False)
+            and not getattr(forward_batch, "dllm_is_pure_prefill", False)
+        ):
+            tc_cpu = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
+            ext_cpu = forward_batch.extend_seq_lens_cpu
+            if tc_cpu is not None and ext_cpu is not None and len(tc_cpu) == len(ext_cpu):
+                tot_tc = sum(int(x) for x in tc_cpu)
+                tot_ext = sum(int(x) for x in ext_cpu)
+                if 0 < tot_tc < tot_ext:
+                    dllm_causal_prefix_lens = torch.tensor(
+                        [min(int(tc), int(el)) for tc, el in zip(tc_cpu, ext_cpu)],
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
 
         self.forward_metadata = ForwardMetadata(
             attn_logits,
@@ -1437,6 +1459,7 @@ class TritonAttnBackend(AttentionBackend):
             dllm_skip_all_kv_write=dllm_skip_all_kv_write,
             dllm_has_negative_write_loc=dllm_has_negative_write_loc,
             dllm_max_prefix_len=dllm_max_prefix_len,
+            dllm_causal_prefix_lens=dllm_causal_prefix_lens,
         )
 
     def init_cuda_graph_state(
@@ -1448,6 +1471,12 @@ class TritonAttnBackend(AttentionBackend):
     ):
         if self.dllm_attention is not None:
             self.dllm_attention.init_graph_state(max_bs, max_num_tokens)
+        if getattr(self, "dllm_block_causal_graph", False):
+            # Preallocate static Split-KV partials before CUDA Graph capture so
+            # long-context (2k-32k+) graph buckets run Split-KV with zero allocations.
+            self._get_dllm_split_scratch(
+                max(max_num_tokens, 1024), self.num_head, self.v_head_dim
+            )
         # forward_decode's split-KV partials; a backend that never decodes keeps none.
         decode_tokens = max_num_tokens if self.runs_decode else 0
         self.cuda_graph_attn_logits = torch.zeros(
@@ -1629,10 +1658,20 @@ class TritonAttnBackend(AttentionBackend):
                 windows=self._graph_window_rails(bs, out_cache_locs, with_offsets=True),
             )
         elif forward_mode.is_dllm_extend():
+            req_width = self.dllm_req_width or self.dllm_block_size
+            blk_sz = max(1, int(self.dllm_block_size or 32))
+            cg_max_prefix = 0
+            if os.environ.get("SGLANG_DLLM_CG_SPLIT_KV", "0") == "1":
+                num_q_blks = max(1, int(req_width or blk_sz) // blk_sz)
+                base_ctas_est = bs * max(1, int(self.num_kv_heads)) * num_q_blks
+                if base_ctas_est <= 64:
+                    cg_max_prefix = int(
+                        os.environ.get("SGLANG_DLLM_CG_SPLIT_KV_PREFIX", "4096")
+                    )
             return ForwardMetadata(
                 attn_logits=None,
                 attn_lse=None,
-                max_extend_len=self.dllm_req_width or self.dllm_block_size,
+                max_extend_len=req_width,
                 num_kv_splits=None,
                 kv_indptr=self.kv_indptr[: bs + 1],
                 kv_indices=self.cuda_graph_kv_indices,
@@ -1646,7 +1685,7 @@ class TritonAttnBackend(AttentionBackend):
                 dllm_block_size=int(self.dllm_block_size or 0),
                 dllm_skip_all_kv_write=self.dllm_zero_write_graph,
                 dllm_has_negative_write_loc=self.dllm_horizontal_pp_graph,
-                dllm_max_prefix_len=0,
+                dllm_max_prefix_len=cg_max_prefix,
             )
         elif forward_mode.is_draft_extend_v2():
             return ForwardMetadata(
@@ -2437,6 +2476,10 @@ class TritonAttnBackend(AttentionBackend):
             if self.forward_metadata.dllm_valid_extend_lens is not None:
                 kwargs["valid_extend_lens"] = (
                     self.forward_metadata.dllm_valid_extend_lens
+                )
+            if self.forward_metadata.dllm_causal_prefix_lens is not None:
+                kwargs["causal_prefix_lens"] = (
+                    self.forward_metadata.dllm_causal_prefix_lens
                 )
             if self.forward_metadata.dllm_max_prefix_len >= 256:
                 q_ext = args[0]

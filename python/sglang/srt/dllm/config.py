@@ -54,11 +54,23 @@ class DllmConfig:
         return self.scheduler_mode == "pp"
 
     @property
+    def early_admit_on_to_cache_enabled(self) -> bool:
+        return (
+            self.is_pp_scheduler
+            and self.block_buffer_enabled
+            and self.pp_size > 1
+            and os.environ.get("SGLANG_DLLM_EARLY_ADMIT_ON_TO_CACHE", "0") == "1"
+        )
+
+    @property
     def horizontal_pp_enabled(self) -> bool:
         return (
             self.is_pp_scheduler
             and self.block_buffer_enabled
-            and self.block_buffer_size > 1
+            and (
+                self.block_buffer_size > 1
+                or os.environ.get("SGLANG_DLLM_EARLY_ADMIT_ON_TO_CACHE", "0") == "1"
+            )
             and self.pp_size > 1
             and os.environ.get("SGLANG_DLLM_HORIZONTAL_PP", "0") == "1"
         )
@@ -181,15 +193,18 @@ class DllmConfig:
         from sglang.srt.dllm.algorithm import get_algorithm_cls
 
         algorithm_cls = get_algorithm_cls(cfg.dllm_algorithm)
-        is_buffer_algorithm = cfg.dllm_algorithm == "BlockBufferJointThreshold"
+        is_buffer_algorithm = cfg.dllm_algorithm in (
+            "BlockBufferJointThreshold",
+            "BlockBufferDMax",
+        )
         if block_buffer_size > 0 and not is_buffer_algorithm:
             raise ValueError(
                 "dllm_block_buffer_size requires --dllm-algorithm "
-                "BlockBufferJointThreshold"
+                "BlockBufferJointThreshold or BlockBufferDMax"
             )
         if is_buffer_algorithm and block_buffer_size <= 0:
             raise ValueError(
-                "BlockBufferJointThreshold requires --dllm-block-buffer-size > 0"
+                f"{cfg.dllm_algorithm} requires --dllm-block-buffer-size > 0"
             )
         required_algorithm = params.get("algorithm")
         if required_algorithm is not None and required_algorithm != cfg.dllm_algorithm:
@@ -274,6 +289,34 @@ class DllmConfig:
 
             # Parse common algorithm configurations
             block_size = algorithm_config.get("block_size", block_size)
+
+        # Auto-populate official Clover-35B decoding controls from generation_config.json
+        # unless explicitly overridden in --dllm-algorithm-config.
+        if arch == "CloverMoeModelLM":
+            gen_cfg = getattr(model_config, "hf_generation_config", None)
+            if gen_cfg is not None:
+                for key in (
+                    "presence_penalty",
+                    "frequency_penalty",
+                    "repetition_penalty",
+                    "dllm_length_penalty",
+                    "dllm_length_penalty_start",
+                    "dllm_length_penalty_window",
+                    "dllm_think_end_bias",
+                    "dllm_think_end_start",
+                    "dllm_think_end_window",
+                    "dllm_think_end_token_id",
+                ):
+                    if key not in algorithm_config:
+                        val = getattr(gen_cfg, key, None)
+                        if val is not None:
+                            algorithm_config[key] = val
+            if "stop_token_ids" not in algorithm_config and getattr(
+                model_config, "hf_eos_token_id", None
+            ):
+                algorithm_config["stop_token_ids"] = sorted(
+                    int(i) for i in model_config.hf_eos_token_id
+                )
 
         if algorithm_cls.requires_separate_context_encoding:
             algorithm_cls.validate_block_size(block_size)

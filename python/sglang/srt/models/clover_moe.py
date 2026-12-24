@@ -182,6 +182,15 @@ class CloverSparseMoeBlock(Qwen2MoeSparseMoeBlock):
         )
         if hidden_states.shape[0] % blk_sz != 0:
             blk_sz = hidden_states.shape[0] // max(1, forward_batch.batch_size)
+        # CUDA-Graph-captured pure-ACTIVE path: every block is ACTIVE preview.
+        if getattr(forward_batch, "can_run_decode_cuda_graph", False):
+            self.gate.preview_block_size = blk_sz
+            self.gate.preview_block_mask = None
+            try:
+                return super().forward(hidden_states, forward_batch, defer_finalize)
+            finally:
+                self.gate.preview_block_size = None
+                self.gate.preview_block_mask = None
         to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
         ext_lens = forward_batch.extend_seq_lens_cpu
         preview_mask: Optional[list[bool]] = None
@@ -464,6 +473,33 @@ class CloverRadixLinearAttention(RadixLinearAttention):
         cache = backend.state_layer_cache(self.layer_id)
         conv_states = cache.conv[0]
         ssm_states = cache.temporal
+
+        # CUDA-Graph-captured zero-write pure-ACTIVE BD-GDN preview fast path:
+        # uses static backend-owned metadata tensors (zero .tolist() syncs, zero H2D).
+        cg_b2r = getattr(backend.forward_metadata, "clover_cg_block_to_req", None)
+        if (
+            getattr(forward_batch, "can_run_decode_cuda_graph", False)
+            and cg_b2r is not None
+        ):
+            cg_blk = int(getattr(backend.forward_metadata, "clover_cg_block_size", 32))
+            return self._run_zero_write_preview(
+                mixed_qkv,
+                a,
+                b,
+                conv_states,
+                ssm_states,
+                cache_indices,
+                cg_blk,
+                backend.forward_metadata.clover_cg_valid_mask,
+                cg_b2r,
+                backend.forward_metadata.clover_cg_block_prev_blk,
+                backend.forward_metadata.clover_cg_cu_blocks,
+                None,
+                None,
+                None,
+                None,
+                unmasked_roll_mask=None,
+            )
 
         block_size = int(getattr(forward_batch, "dllm_block_size", 0) or 0)
         if block_size <= 0:
@@ -945,21 +981,26 @@ class CloverAttentionDecoderLayer(nn.Module):
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions, hidden_states=hidden_states
         )
-        is_preview = (
+        if getattr(forward_batch, "can_run_decode_cuda_graph", False) and (
             forward_batch.forward_mode.is_dllm_extend()
-            and not getattr(forward_batch, "dllm_is_pure_prefill", False)
-        )
-        if is_preview:
-            to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
-            ext_lens = forward_batch.extend_seq_lens_cpu
-            if (
-                to_cache_lens is not None
-                and ext_lens is not None
-                and len(to_cache_lens) == len(ext_lens)
-                and all(int(tc) >= int(el) for tc, el in zip(to_cache_lens, ext_lens))
-            ):
-                # Pure TO_CACHE commit step (e.g. buf=1) -> exact causal full-attention!
-                is_preview = False
+        ):
+            is_preview = True
+        else:
+            is_preview = (
+                forward_batch.forward_mode.is_dllm_extend()
+                and not getattr(forward_batch, "dllm_is_pure_prefill", False)
+            )
+            if is_preview:
+                to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
+                ext_lens = forward_batch.extend_seq_lens_cpu
+                if (
+                    to_cache_lens is not None
+                    and ext_lens is not None
+                    and len(to_cache_lens) == len(ext_lens)
+                    and all(int(tc) >= int(el) for tc, el in zip(to_cache_lens, ext_lens))
+                ):
+                    # Pure TO_CACHE commit step (e.g. buf=1) -> exact causal full-attention!
+                    is_preview = False
         attn = self.attn_preview if is_preview else self.attn
         attn_output = attn(q, k, v, forward_batch)
         if self.attn_output_gate:

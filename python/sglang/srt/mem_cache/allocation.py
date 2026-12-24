@@ -470,6 +470,11 @@ def dllm_buffer_write_len(req: Req, extend_len: int, *, is_pure_prefill: bool) -
     blk = buf.block_size
     horiz_bid = getattr(req, "dllm_horiz_block_id", None)
     if horiz_bid is not None:
+        # For hybrid-SSM models (Clover buf=1), ACTIVE preview blocks stay
+        # strictly zero-write (only TO_CACHE causal commits write final KV).
+        if getattr(req, "dllm_horiz_zero_write_active", False):
+            hblk = buf.get(horiz_bid)
+            return blk if hblk.is_to_cache else 0
         # In Horizontal Block-PP, every scheduled block writes its Stage-local
         # transient frontier KV contiguously into req_to_token (allocated once
         # and reused in-place across denoise steps, then freed on drain) so

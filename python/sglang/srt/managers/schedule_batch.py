@@ -1232,6 +1232,23 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def _prepare_prefill_tracking(self) -> None:
         self._clear_tracking()
+        if (
+            self.is_dllm()
+            and getattr(self.dllm_config, "block_buffer_enabled", False)
+            and not getattr(self, "dllm_is_pure_prefill", False)
+        ):
+            # Only track/checkpoint Mamba/GDN states on 100% causal TO_CACHE commit
+            # steps (never on zero-write ACTIVE preview or mixed rows).
+            tc_lens = getattr(self, "dllm_to_cache_lens", None)
+            if (
+                tc_lens is None
+                or len(tc_lens) != len(self.extend_lens)
+                or not all(
+                    int(tc) >= int(el) and int(el) > 0
+                    for tc, el in zip(tc_lens, self.extend_lens)
+                )
+            ):
+                return
         checkpoints = prepare_prefill_checkpoints(
             self.reqs,
             tree_cache=self.tree_cache,

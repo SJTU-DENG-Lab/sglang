@@ -689,6 +689,29 @@ class TpModelWorker(BaseTpWorker):
                 self.dllm_algorithm, self.model_runner, forward_batch, batch
             )
 
+        def _attach_req_dllm_sampling_meta(st, req, default_slots: int):
+            out_ids = list(req.output_ids) if getattr(req, "output_ids", None) else []
+            sp = getattr(req, "sampling_params", None)
+            if st is None:
+                st = {
+                    "finished": torch.zeros(default_slots, dtype=torch.bool),
+                    "post_edit_steps": torch.zeros(default_slots, dtype=torch.int32),
+                }
+            else:
+                st = dict(st)
+            st["committed_token_ids"] = out_ids
+            st["committed_length"] = len(out_ids)
+            if sp is not None:
+                st["temperature"] = getattr(sp, "temperature", 0.0)
+                st["top_p"] = getattr(sp, "top_p", 1.0)
+                st["top_k"] = getattr(sp, "top_k", -1)
+                st["presence_penalty"] = getattr(sp, "presence_penalty", 0.0)
+                st["frequency_penalty"] = getattr(sp, "frequency_penalty", 0.0)
+                st["repetition_penalty"] = getattr(sp, "repetition_penalty", 1.0)
+                if getattr(sp, "stop_token_ids", None):
+                    st["stop_token_ids"] = list(sp.stop_token_ids)
+            return st
+
         algo_states = None
         if batch is not None and (
             self.dllm_algorithm.fdfo
@@ -696,6 +719,7 @@ class TpModelWorker(BaseTpWorker):
         ):
             horiz_blocks = getattr(batch, "dllm_horiz_blocks", None)
             prefill_mask = getattr(batch, "dllm_prefill_row_mask", None)
+            uses_buf = getattr(self.dllm_algorithm, "uses_per_req_state", False)
             if horiz_blocks is not None:
                 algo_states = []
                 for req, hb in zip(batch.reqs, horiz_blocks):
@@ -703,23 +727,35 @@ class TpModelWorker(BaseTpWorker):
                         algo_states.append(None)
                         continue
                     st = req.dllm_horiz_algo_states.get(hb[0])
-                    if st is not None and req.output_ids:
-                        st = dict(st)
-                        st["committed_token_ids"] = list(req.output_ids)
-                    elif st is None and req.output_ids:
-                        st = {
-                            "finished": torch.zeros(1, dtype=torch.bool),
-                            "post_edit_steps": torch.zeros(1, dtype=torch.int32),
-                            "committed_token_ids": list(req.output_ids),
-                        }
-                    algo_states.append(st)
+                    algo_states.append(_attach_req_dllm_sampling_meta(st, req, 1))
             elif prefill_mask is not None:
                 algo_states = [
-                    None if is_p else req.dllm_algo_state
+                    None
+                    if is_p
+                    else (
+                        _attach_req_dllm_sampling_meta(
+                            req.dllm_algo_state,
+                            req,
+                            max(1, getattr(req, "dllm_buffer_scheduled_slots", 1) or 1),
+                        )
+                        if uses_buf
+                        else req.dllm_algo_state
+                    )
                     for req, is_p in zip(batch.reqs, prefill_mask)
                 ]
             else:
-                algo_states = [req.dllm_algo_state for req in batch.reqs]
+                algo_states = [
+                    (
+                        _attach_req_dllm_sampling_meta(
+                            req.dllm_algo_state,
+                            req,
+                            max(1, getattr(req, "dllm_buffer_scheduled_slots", 1) or 1),
+                        )
+                        if uses_buf
+                        else req.dllm_algo_state
+                    )
+                    for req in batch.reqs
+                ]
 
         run_kwargs = {}
         if pp_proxy_tensors is not None:

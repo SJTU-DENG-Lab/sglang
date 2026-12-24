@@ -469,9 +469,11 @@ def _fwd_kernel(
     aux0_stride_h=0,
     aux0_len=0,
     valid_extend_lens_ptr=None,
+    causal_prefix_lens_ptr=None,
     IS_BLOCK_CAUSAL: tl.constexpr = False,
     DLLM_BLOCK_SIZE: tl.constexpr = 0,
     HAS_VALID_EXTEND_LENS: tl.constexpr = False,
+    HAS_CAUSAL_PREFIX_LENS: tl.constexpr = False,
 ):
     if USE_COMPACT_TILE_GRID:
         output_tile = tl.program_id(0)
@@ -843,9 +845,19 @@ def _fwd_kernel(
             custom_mask = (custom_mask != 0) & valid_m[:, None] & mask_n[None, :]
             final_mask &= custom_mask
         elif IS_BLOCK_CAUSAL:
-            q_blk = (cur_block_m * BLOCK_M + offs_m[:, None]) // DLLM_BLOCK_SIZE
-            k_blk = (start_n + offs_n[None, :]) // DLLM_BLOCK_SIZE
-            mask_block_causal = (k_blk <= q_blk) & valid_m[:, None] & mask_n[None, :]
+            q_pos = cur_block_m * BLOCK_M + offs_m[:, None]
+            k_pos = start_n + offs_n[None, :]
+            q_blk = q_pos // DLLM_BLOCK_SIZE
+            k_blk = k_pos // DLLM_BLOCK_SIZE
+            if HAS_CAUSAL_PREFIX_LENS:
+                cur_causal_len = tl.load(causal_prefix_lens_ptr + cur_seq)
+                mask_block_causal = (
+                    tl.where(q_pos < cur_causal_len, k_pos <= q_pos, k_blk <= q_blk)
+                    & valid_m[:, None]
+                    & mask_n[None, :]
+                )
+            else:
+                mask_block_causal = (k_blk <= q_blk) & valid_m[:, None] & mask_n[None, :]
             final_mask &= mask_block_causal
         elif IS_CAUSAL:
             mask_causual = (cur_block_m * BLOCK_M + offs_m[:, None]) >= (
@@ -2234,6 +2246,7 @@ def extend_attention_fwd(
     is_block_causal: bool = False,
     dllm_block_size: int = 0,
     valid_extend_lens=None,
+    causal_prefix_lens: Optional[torch.Tensor] = None,
     use_gqa_grouped: Optional[bool] = None,
     max_prefix_len: Optional[int] = None,
     dllm_num_kv_splits: Optional[int] = None,
@@ -2478,6 +2491,7 @@ def extend_attention_fwd(
             and not USE_FP8_PREFIX
             and not USE_FP8_EXTEND
             and not _is_hip
+            and causal_prefix_lens is None
         )
         can_gqa_group = (
             can_dllm_fast
@@ -2910,9 +2924,11 @@ def extend_attention_fwd(
         aux0_stride_h=aux0_stride_h,
         aux0_len=aux0_len,
         valid_extend_lens_ptr=valid_extend_lens,
+        causal_prefix_lens_ptr=causal_prefix_lens,
         IS_BLOCK_CAUSAL=is_block_causal,
         DLLM_BLOCK_SIZE=dllm_block_size if is_block_causal else 0,
         HAS_VALID_EXTEND_LENS=valid_extend_lens is not None,
+        HAS_CAUSAL_PREFIX_LENS=causal_prefix_lens is not None,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,

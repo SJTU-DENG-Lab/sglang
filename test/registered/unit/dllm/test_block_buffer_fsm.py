@@ -155,5 +155,72 @@ class TestBlockBufferTransitions(unittest.TestCase):
         self.assertEqual(buf.blocks[0].status, BlockStatus.DUMMY)
 
 
+class TestBlockBufferEarlyAdmission(unittest.TestCase):
+    def test_buf1_clover_early_admits_b1_behind_in_flight_to_cache(self):
+        buf = DllmBlockBuffer.from_prompt(
+            block_size=32,
+            buffer_size=1,
+            prompt_len=64,
+            add_block_threshold=0.5,
+            max_to_cache_shadow_slots=1,
+        )
+        b0 = buf.activate_next()
+        self.assertEqual((b0.block_id, b0.start, b0.end), (2, 64, 96))
+        buf.update_block(b0.block_id, progress=1.0, commit_ready=True)
+        buf.prepare_to_cache()
+        self.assertEqual([b.status for b in buf.blocks], [BlockStatus.TO_CACHE])
+
+        # Once b0 (TO_CACHE) launches into L0, admit b1 immediately behind it!
+        b1 = buf.admit_early_behind_to_cache(max_active=1)
+        self.assertIsNotNone(b1)
+        self.assertEqual((b1.block_id, b1.start, b1.end), (3, 96, 128))
+        self.assertEqual(
+            [b.status for b in buf.blocks],
+            [BlockStatus.TO_CACHE, BlockStatus.ACTIVE],
+        )
+        # Cannot admit a second shadow block while max_active=1
+        self.assertIsNone(buf.admit_early_behind_to_cache(max_active=1))
+
+        # Retiring b0 shrinks cleanly back to [b1(ACTIVE)] of length 1 (no extra DUMMY!)
+        retired = buf.commit_written_to_cache({b0.block_id})
+        self.assertEqual([b.block_id for b in retired], [2])
+        self.assertEqual(len(buf.blocks), 1)
+        self.assertEqual(buf.blocks[0].block_id, 3)
+        self.assertEqual(buf.blocks[0].status, BlockStatus.ACTIVE)
+
+    def test_buf2_dmax_early_admits_b2_and_respects_max_block_end(self):
+        buf = DllmBlockBuffer.from_prompt(
+            block_size=32,
+            buffer_size=2,
+            prompt_len=64,
+            add_block_threshold=0.10,
+            token_stability_threshold=0.0,
+            max_to_cache_shadow_slots=1,
+        )
+        b0 = buf.activate_next()
+        buf.update_block(b0.block_id, progress=0.5)
+        b1 = buf.try_activate_next()
+        self.assertIsNotNone(b1)
+        buf.update_block(b0.block_id, progress=1.0, commit_ready=True)
+        buf.prepare_to_cache()
+        buf.update_block(b1.block_id, progress=0.25)
+
+        # Cap prevents admitting past max_block_end
+        self.assertIsNone(
+            buf.admit_early_behind_to_cache(max_active=2, max_block_end=128)
+        )
+        # Sufficient cap admits b2 into shadow slot 2 -> [b0(TC), b1(ACT), b2(ACT)]
+        b2 = buf.admit_early_behind_to_cache(max_active=2, max_block_end=160)
+        self.assertIsNotNone(b2)
+        self.assertEqual((b2.block_id, b2.start, b2.end), (4, 128, 160))
+        self.assertEqual(len(buf.blocks), 3)
+
+        # Retiring b0 shrinks cleanly back to [b1(ACT), b2(ACT)] of length 2
+        retired = buf.commit_written_to_cache({b0.block_id})
+        self.assertEqual([b.block_id for b in retired], [2])
+        self.assertEqual([b.block_id for b in buf.blocks], [3, 4])
+        self.assertEqual([b.status for b in buf.blocks], [BlockStatus.ACTIVE, BlockStatus.ACTIVE])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,9 @@ def block_buffer_joint_threshold_step_torch(
     edit_threshold: float = 0.0,
     max_post_edit_steps: int = 16,
     penalty_lambda: float = 0.0,
+    temperatures: list[float] | None = None,
+    top_ps: list[float] | None = None,
+    top_ks: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run one JointThreshold step on flattened buffer slots.
 
@@ -45,6 +48,9 @@ def block_buffer_joint_threshold_step_torch(
         edit_threshold=edit_threshold,
         max_post_edit_steps=max_post_edit_steps,
         penalty_lambda=penalty_lambda,
+        temperatures=temperatures,
+        top_ps=top_ps,
+        top_ks=top_ks,
     )
     finished_out = torch.where(active_mask, effective_finished, finished_in)
     return input_ids, finished_out, post_edit_steps
