@@ -46,11 +46,13 @@ def _ref_multiblock_conv(
                 hist = clean_conv_states[slot].float().T  # [W-1, C]
             else:
                 prev_base = (blk_idx - 1) * block_size
-                hist_toks = x[prev_base + block_size - (W - 1) : prev_base + block_size]
-                hist_valid = active_valid_mask[
-                    prev_base + block_size - (W - 1) : prev_base + block_size
-                ].float()[:, None]
-                hist = hist_toks * hist_valid
+                hist = torch.zeros((W - 1, C), device=x.device, dtype=torch.float32)
+                for h_i in range(W - 1):
+                    prev_pos = block_size - (W - 1) + h_i
+                    if prev_pos >= 0:
+                        tok = prev_base + prev_pos
+                        if bool(active_valid_mask[tok]):
+                            hist[h_i] = x[tok]
 
             cur_valid = active_valid_mask[base : base + block_size].float()[:, None]
             cur_x = x[base : base + block_size] * cur_valid
@@ -474,6 +476,183 @@ class TestCloverMultiBlockGDN(unittest.TestCase):
         self.assertTrue(torch.equal(torch.isinf(out), torch.isinf(ref)))
         finite = ~torch.isinf(ref)
         self.assertTrue(torch.equal(out[finite], ref[finite]))
+
+    def test_clover_conv1d_small_blocks_and_dual_causal_out(self):
+        """Verify single-load shift-window Conv1D across B in {1,2,4,8,32} + Dual Causal out."""
+        from sglang.kernels.ops.mamba.clover_multiblock_conv_triton import (
+            clover_multiblock_conv_triton,
+        )
+
+        torch.manual_seed(99)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        C = 256
+        W = 4
+
+        for B in (1, 2, 4, 8, 32):
+            cu_blocks = [0, 3, 4]
+            total_blks = cu_blocks[-1]
+            T = total_blks * B
+            x = torch.randn((T, C), device=device, dtype=dtype)
+            clean_conv = torch.randn((4, C, W - 1), device=device, dtype=dtype)
+            cache_idx = torch.tensor([2, 0], dtype=torch.int32, device=device)
+            w = torch.randn((C, 1, W), device=device, dtype=dtype)
+            rw = torch.randn((C, 1, W - 1), device=device, dtype=dtype)
+            bias = torch.randn((C,), device=device, dtype=dtype)
+            valid = torch.ones((T,), device=device, dtype=torch.bool)
+            if B >= 4:
+                valid[B - 1] = False
+
+            b2r = torch.tensor([0, 0, 0, 1], dtype=torch.int32, device=device)
+            prev_sym = torch.tensor([-1, -1, -1, -1], dtype=torch.int32, device=device)
+            prev_causal = torch.tensor([-1, 0, 1, -1], dtype=torch.int32, device=device)
+
+            sym_out, causal_out = clover_multiblock_conv_triton(
+                x,
+                clean_conv_states=clean_conv,
+                cache_indices=cache_idx,
+                conv_weights=w,
+                bias=bias,
+                activation="silu",
+                block_size=B,
+                active_valid_mask=valid,
+                block_to_req=b2r,
+                block_prev_blk=prev_sym,
+                conv_mode="independent_symmetric",
+                conv_right_weight=rw,
+                return_causal_out=True,
+                causal_block_prev_blk=prev_causal,
+            )
+            ref_causal = _ref_multiblock_conv(
+                x, clean_conv, cache_idx, w, bias, None, valid, cu_blocks, B
+            )
+            # Symmetric with prev_sym=-1 reads clean_conv for every block
+            ref_sym_standalone = clover_multiblock_conv_triton(
+                x,
+                clean_conv_states=clean_conv,
+                cache_indices=cache_idx,
+                conv_weights=w,
+                bias=bias,
+                activation="silu",
+                block_size=B,
+                active_valid_mask=valid,
+                block_to_req=b2r,
+                block_prev_blk=prev_sym,
+                conv_mode="independent_symmetric",
+                conv_right_weight=rw,
+            )
+            self.assertLess(
+                (causal_out.float() - ref_causal.float()).abs().max().item(),
+                2.5e-2,
+                f"Dual-output causal mismatch at B={B}",
+            )
+            self.assertTrue(
+                torch.equal(sym_out, ref_sym_standalone),
+                f"Dual-output sym mismatch at B={B}",
+            )
+
+    def test_clover_gdn_3stage_large_batch_r1_guard_and_inplace_pp(self):
+        """Verify 3-stage zero-spill Vertical MBD (bs=8, R=4), R=1 guard, and in-place PP ring."""
+        from sglang.kernels.ops.attention.clover_multiblock_gdn_triton import (
+            clover_multiblock_gdn_triton,
+        )
+
+        torch.manual_seed(123)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        bs, R, B = 8, 4, 32
+        Hq, Hk, Hv, K, V = 4, 4, 8, 128, 128
+        T = bs * R * B
+        scale = K**-0.5
+
+        q = torch.randn((1, T, Hq, K), device=device, dtype=dtype)
+        k = torch.randn((1, T, Hk, K), device=device, dtype=dtype)
+        v = torch.randn((1, T, Hv, V), device=device, dtype=dtype)
+        g = -torch.rand((T, Hv), device=device, dtype=torch.float32) * 0.4
+        beta = torch.sigmoid(torch.randn((T, Hv), device=device, dtype=torch.float32))
+        clean_ssm = torch.randn((bs, Hv, V, K), device=device, dtype=torch.float32) * 0.25
+        clean_orig = clean_ssm.clone()
+        cache_idx = torch.arange(bs, dtype=torch.int32, device=device)
+        valid = torch.ones((T,), dtype=torch.bool, device=device)
+        cu_list = list(range(0, bs * R + 1, R))
+        cu_t = torch.tensor(cu_list, dtype=torch.int32, device=device)
+        ls = torch.full((Hv,), 2.0, device=device, dtype=torch.float32)
+        hb = torch.full((Hv,), 1.0, device=device, dtype=torch.float32)
+        hc = torch.full((Hv,), 0.5, device=device, dtype=torch.float32)
+
+        out_vert = clover_multiblock_gdn_triton(
+            q, k, v, g=g, beta=beta,
+            clean_ssm_states=clean_ssm,
+            cache_indices=cache_idx,
+            active_valid_mask=valid,
+            block_size=B,
+            scale=scale,
+            softmax_logit_scale=ls,
+            softmax_history_bias=hb,
+            softmax_history_c=hc,
+            cu_blocks=cu_t,
+        )
+        self.assertTrue(torch.equal(clean_ssm, clean_orig))
+        ref, _ = _ref_multiblock_gdn(
+            q, k, v, g, beta, clean_ssm, cache_idx, valid, cu_list, B, scale, ls, hb, hc
+        )
+        diff = (out_vert.float() - ref.float()).abs().max().item()
+        self.assertLess(diff, 2e-2, f"3-stage Vertical bs=8 R=4 max_abs_diff={diff}")
+
+        # Test R=1 with non-None g/beta -> must match g=None/beta=None bit-for-bit!
+        T1 = bs * B
+        o_r1_gb = clover_multiblock_gdn_triton(
+            q[:, :T1], k[:, :T1], v[:, :T1], g=g[:T1], beta=beta[:T1],
+            clean_ssm_states=clean_ssm, cache_indices=cache_idx,
+            active_valid_mask=valid[:T1], block_size=B, scale=scale,
+            softmax_logit_scale=ls, softmax_history_bias=hb, softmax_history_c=hc,
+        )
+        o_r1_none = clover_multiblock_gdn_triton(
+            q[:, :T1], k[:, :T1], v[:, :T1],
+            clean_ssm_states=clean_ssm, cache_indices=cache_idx,
+            active_valid_mask=valid[:T1], block_size=B, scale=scale,
+            softmax_logit_scale=ls, softmax_history_bias=hb, softmax_history_c=hc,
+        )
+        self.assertTrue(torch.equal(o_r1_gb, o_r1_none))
+
+        # Test Horizontal Async PP with IN-PLACE frontier ring slot reuse (f_read == f_write)!
+        ring = torch.zeros((bs, Hv, V, K), device=device, dtype=torch.float32)
+        b2r_step = torch.arange(bs, dtype=torch.int32, device=device)
+        for r_step in range(R):
+            idx_list = [req * R + r_step for req in range(bs)]
+            qs = torch.cat([q[:, bi * B : (bi + 1) * B] for bi in idx_list], dim=1)
+            ks = torch.cat([k[:, bi * B : (bi + 1) * B] for bi in idx_list], dim=1)
+            vs = torch.cat([v[:, bi * B : (bi + 1) * B] for bi in idx_list], dim=1)
+            gs = torch.cat([g[bi * B : (bi + 1) * B] for bi in idx_list], dim=0)
+            bs_ = torch.cat([beta[bi * B : (bi + 1) * B] for bi in idx_list], dim=0)
+            ms = torch.cat([valid[bi * B : (bi + 1) * B] for bi in idx_list], dim=0)
+            f_read = (
+                torch.full((bs,), -1, dtype=torch.int32, device=device)
+                if r_step == 0
+                else b2r_step
+            )
+            f_write = (
+                b2r_step
+                if r_step < R - 1
+                else torch.full((bs,), -1, dtype=torch.int32, device=device)
+            )
+            o_pp = clover_multiblock_gdn_triton(
+                qs, ks, vs, g=gs, beta=bs_,
+                clean_ssm_states=clean_ssm, cache_indices=cache_idx,
+                active_valid_mask=ms, block_size=B, scale=scale,
+                softmax_logit_scale=ls, softmax_history_bias=hb, softmax_history_c=hc,
+                frontier_ssm_ring=ring, block_to_req=b2r_step,
+                frontier_read_slot=f_read, frontier_write_slot=f_write,
+            )
+            expected = torch.cat(
+                [out_vert[:, bi * B : (bi + 1) * B] for bi in idx_list], dim=1
+            )
+            pp_diff = (o_pp.float() - expected.float()).abs().max().item()
+            self.assertLess(
+                pp_diff,
+                1e-4,
+                f"In-place PP ring vs 3-stage Vertical diff at step {r_step}: {pp_diff}",
+            )
 
 
 if __name__ == "__main__":

@@ -332,6 +332,8 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             and cu_blocks is not None
             and total_blocks > cache_indices.numel()
         )
+        need_causal_state_conv = frontier_ssm_ring is not None or roll_mbd
+
         # Official BD-GDN preview uses independent symmetric conv from clean conv state
         # so masked tokens in leading blocks never leak into trailing blocks' conv window.
         preview_prev_blk = (
@@ -339,42 +341,16 @@ class CloverRadixLinearAttention(RadixLinearAttention):
             if (roll_mbd and frontier_conv_ring is None)
             else block_prev_blk
         )
-        conv_out = clover_multiblock_conv_triton(
-            mixed_qkv,
-            clean_conv_states=conv_states,
-            cache_indices=cache_indices,
-            conv_weights=self.conv_weights,
-            bias=self.bias,
-            activation=self.activation,
-            block_size=block_size,
-            active_valid_mask=valid_mask,
-            block_to_req=block_to_req,
-            block_prev_blk=preview_prev_blk,
-            frontier_conv_ring=frontier_conv_ring,
-            frontier_read_slot=f_read_slot,
-            frontier_write_slot=f_write_slot,
-            conv_mode="independent_symmetric",
-            conv_right_weight=self.conv_right_weight,
-        )
-
-        query, key, value = torch.split(
-            conv_out, [self.q_dim, self.k_dim, self.v_dim], dim=-1
-        )
-        query = query.view(1, seq_len, self.num_q_heads, self.head_q_dim)
-        key = key.view(1, seq_len, self.num_k_heads, self.head_k_dim)
-        value = value.view(1, seq_len, self.num_v_heads, self.head_v_dim)
 
         # Prefix-Contiguous Causal State Rolling (PCSR):
         # Official Clover commits causal SSM states using left-only causal conv
         # (never symmetric conv_right!). When rolling transient SSM state across
-        # concurrent ACTIVE blocks, compute separate causal state_key/state_value
-        # and roll ONLY the contiguous unmasked prefix of each block (cumprod) so
-        # zero [MASK] tokens ever contaminate causal conv or rolled GDN states.
+        # concurrent ACTIVE blocks, fuse BOTH symmetric preview conv and causal
+        # state conv into ONE dual-output Conv1D kernel launch and roll ONLY the
+        # contiguous unmasked prefix of each block (cumprod).
         state_key: Optional[torch.Tensor] = None
         state_value: Optional[torch.Tensor] = None
-        if frontier_ssm_ring is not None or roll_mbd:
-            # Causal conv for state update (no conv_right_weight): only inherit
-            # previous block's tail when that entire block is unmasked.
+        if need_causal_state_conv:
             if unmasked_roll_mask is not None:
                 blk_unmasked = unmasked_roll_mask.view(total_blocks, block_size)
                 prefix_unmasked = (
@@ -393,7 +369,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                 prefix_unmasked = None
                 safe_prev = block_prev_blk
 
-            state_conv_out = clover_multiblock_conv_triton(
+            conv_out, state_conv_out = clover_multiblock_conv_triton(
                 mixed_qkv,
                 clean_conv_states=conv_states,
                 cache_indices=cache_indices,
@@ -403,12 +379,14 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                 block_size=block_size,
                 active_valid_mask=valid_mask,
                 block_to_req=block_to_req,
-                block_prev_blk=safe_prev,
+                block_prev_blk=preview_prev_blk,
                 frontier_conv_ring=frontier_conv_ring,
                 frontier_read_slot=f_read_slot,
                 frontier_write_slot=f_write_slot,
-                conv_mode="causal",
-                conv_right_weight=None,
+                conv_mode="independent_symmetric",
+                conv_right_weight=self.conv_right_weight,
+                return_causal_out=True,
+                causal_block_prev_blk=safe_prev,
             )
             _, state_key, state_value = torch.split(
                 state_conv_out, [self.q_dim, self.k_dim, self.v_dim], dim=-1
@@ -424,7 +402,31 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                 g = g * m_f
                 beta = beta * m_f
         else:
+            conv_out = clover_multiblock_conv_triton(
+                mixed_qkv,
+                clean_conv_states=conv_states,
+                cache_indices=cache_indices,
+                conv_weights=self.conv_weights,
+                bias=self.bias,
+                activation=self.activation,
+                block_size=block_size,
+                active_valid_mask=valid_mask,
+                block_to_req=block_to_req,
+                block_prev_blk=preview_prev_blk,
+                frontier_conv_ring=frontier_conv_ring,
+                frontier_read_slot=f_read_slot,
+                frontier_write_slot=f_write_slot,
+                conv_mode="independent_symmetric",
+                conv_right_weight=self.conv_right_weight,
+            )
             g, beta = None, None
+
+        query, key, value = torch.split(
+            conv_out, [self.q_dim, self.k_dim, self.v_dim], dim=-1
+        )
+        query = query.view(1, seq_len, self.num_q_heads, self.head_q_dim)
+        key = key.view(1, seq_len, self.num_k_heads, self.head_k_dim)
+        value = value.view(1, seq_len, self.num_v_heads, self.head_v_dim)
 
         if not supports_clover_multiblock_gdn_triton(
             query, key, value, block_size=block_size
@@ -658,35 +660,48 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                 if pp_meta.active_valid_mask is not None
                 else torch.ones(seq_len, dtype=torch.bool, device=device)
             )
+            mask_id = getattr(self, "mask_token_id", 151669)
+            unmasked_roll = valid_mask & (forward_batch.input_ids[:seq_len] != mask_id)
         else:
-            blk_counts = [el // block_size for el in extend_lens]
-            cu_list = [0]
-            b2r = []
-            prev_list = []
-            roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "0") == "1"
-            for req_i, cnt in enumerate(blk_counts):
-                base = cu_list[-1]
-                for lb in range(cnt):
-                    b2r.append(req_i)
-                    prev_list.append(base + lb - 1 if (roll_conv and lb > 0) else -1)
-                cu_list.append(base + cnt)
-            cu_blocks = torch.tensor(cu_list, dtype=torch.int32, device=device)
-            block_to_req = torch.tensor(b2r, dtype=torch.int32, device=device)
-            block_prev_blk = torch.tensor(prev_list, dtype=torch.int32, device=device)
+            # Cache non-CG preview metadata ONCE per ForwardBatch and reuse across
+            # all 30 linear layers (eliminates 90 H2D copies + 30 .tolist() syncs/step).
+            cache_key = (seq_len, block_size)
+            cached = getattr(forward_batch, "_clover_preview_meta_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                cu_blocks, block_to_req, block_prev_blk, valid_mask, unmasked_roll = cached[1]
+            else:
+                blk_counts = [el // block_size for el in extend_lens]
+                cu_list = [0]
+                b2r = []
+                prev_list = []
+                roll_conv = os.environ.get("SGLANG_CLOVER_MBD_ROLL_STATE", "0") == "1"
+                for req_i, cnt in enumerate(blk_counts):
+                    base = cu_list[-1]
+                    for lb in range(cnt):
+                        b2r.append(req_i)
+                        prev_list.append(base + lb - 1 if (roll_conv and lb > 0) else -1)
+                    cu_list.append(base + cnt)
+                cu_blocks = torch.tensor(cu_list, dtype=torch.int32, device=device)
+                block_to_req = torch.tensor(b2r, dtype=torch.int32, device=device)
+                block_prev_blk = torch.tensor(prev_list, dtype=torch.int32, device=device)
+                valid_lens = getattr(forward_batch, "dllm_valid_extend_lens", None)
+                if valid_lens is not None:
+                    valid_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
+                    pt = 0
+                    for el, vl in zip(extend_lens, valid_lens.tolist()):
+                        valid_mask[pt : pt + min(int(el), int(vl))] = True
+                        pt += int(el)
+                else:
+                    valid_mask = torch.ones(seq_len, dtype=torch.bool, device=device)
+                mask_id = getattr(self, "mask_token_id", 151669)
+                unmasked_roll = valid_mask & (forward_batch.input_ids[:seq_len] != mask_id)
+                forward_batch._clover_preview_meta_cache = (
+                    cache_key,
+                    (cu_blocks, block_to_req, block_prev_blk, valid_mask, unmasked_roll),
+                )
             f_read_slot = None
             f_write_slot = None
-            valid_lens = getattr(forward_batch, "dllm_valid_extend_lens", None)
-            if valid_lens is not None:
-                valid_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
-                pt = 0
-                for el, vl in zip(extend_lens, valid_lens.tolist()):
-                    valid_mask[pt : pt + min(int(el), int(vl))] = True
-                    pt += int(el)
-            else:
-                valid_mask = torch.ones(seq_len, dtype=torch.bool, device=device)
 
-        mask_id = getattr(self, "mask_token_id", 151669)
-        unmasked_roll = valid_mask & (forward_batch.input_ids[:seq_len] != mask_id)
         return self._run_zero_write_preview(
             mixed_qkv,
             a,

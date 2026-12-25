@@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
 It supports page size = 1 and prefill with KV cache (i.e. extend).
 """
 
+import functools
 import logging
 import math
 from typing import Optional
@@ -56,6 +57,13 @@ _use_dflash_block_splitkv = (
     _is_gfx95 or _gfx1250_try_gfx95()
 ) and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
 _dflash_block_splitkv_logged: set = set()
+
+
+@functools.lru_cache(maxsize=None)
+def _dllm_device_props(device_index: int) -> tuple[int, int]:
+    """Return cached (multi_processor_count, shared_memory_per_block_optin)."""
+    props = torch.cuda.get_device_properties(device_index)
+    return int(props.multi_processor_count), int(props.shared_memory_per_block_optin)
 
 try:
     _triton_version_parts = tuple(
@@ -1280,16 +1288,19 @@ def _fwd_kernel_dllm_gqa_grouped(
     PAGE_SIZE: tl.constexpr = 1,
     IDENTITY_KV_INDICES: tl.constexpr = False,
     BF16_DOT: tl.constexpr = False,
+    USE_V_SCALE: tl.constexpr = False,
 ):
     """GQA-grouped block-causal extend attention kernel (fast exp2 + unmasked interior).
 
-    CTA ownership is ``(req, kv_head, q_token_tile)``. Flattening
-    ``(q_token, q_head_within_kv_group)`` into ``BLOCK_M = BLOCK_Q * KV_GROUP_NUM``
-    lets one K/V tile load from HBM serve all ``KV_GROUP_NUM`` query heads.
+    CTA ownership is L2-swizzled as ``(q_token_tile, kv_head, req)`` so all Q
+    tiles of the same ``(req, kv_head)`` execute concurrently and share the
+    same prefix KV cache in L2. Flattening ``(q_token, q_head_within_kv_group)``
+    into ``BLOCK_M = BLOCK_Q * KV_GROUP_NUM`` lets one K/V tile load serve all
+    ``KV_GROUP_NUM`` query heads.
     """
-    cur_seq = tl.program_id(0)
+    cur_q_tile = tl.program_id(0)
     cur_kv_head = tl.program_id(1)
-    cur_q_tile = tl.program_id(2)
+    cur_seq = tl.program_id(2)
     LOG2E: tl.constexpr = 1.4426950408889634
 
     cur_seq_extend_start_idx = tl.load(qo_indptr + cur_seq)
@@ -1309,8 +1320,12 @@ def _fwd_kernel_dllm_gqa_grouped(
     cur_head = cur_kv_head * KV_GROUP_NUM + q_head_in_group
 
     mask_m = q_rel < cur_seq_len_extend
-    mask_d = offs_d < Lq
-    mask_dv = offs_dv < Lv
+    if EVEN_D:
+        mask_d = None
+        mask_dv = None
+    else:
+        mask_d = offs_d < Lq
+        mask_dv = offs_dv < Lv
 
     cur_seq_valid_extend = cur_seq_len_extend
     if HAS_VALID_EXTEND_LENS:
@@ -1355,154 +1370,239 @@ def _fwd_kernel_dllm_gqa_grouped(
     qk_scale_log2 = sm_scale * LOG2E
     qk_scale_pre_log2 = sm_scale * k_scale * LOG2E
 
-    # Stage 1: attend to committed paged prefix KV (loaded once per KV group)
-    # Fast path when no sliding window: split full interior tiles (unmasked) + tail tile
+    # Stage 1: attend to committed paged prefix KV (loaded once per KV group).
+    # - D <= 128 (LLaDA2/DMax): split unmasked interior + tail so interior tiles
+    #   issue unpredicated 128-bit cp.async vectorized loads (~640 GB/s).
+    # - D > 128 (Clover D=256): single unified loop avoids LLVM CFG live-range
+    #   splitting across the duplicated tail block (eliminates 266-294 spills!).
+    UNMASKED_INTERIOR: tl.constexpr = BLOCK_DMODEL <= 128
     if SLIDING_WINDOW_SIZE <= 0:
-        full_prefix_end = (cur_seq_len_prefix // BLOCK_N) * BLOCK_N
-        for start_n in range(0, full_prefix_end, BLOCK_N):
-            start_n = tl.multiple_of(start_n, BLOCK_N)
-            if IDENTITY_KV_INDICES:
-                offs_kv_loc = cur_seq_kv_start_idx + start_n + offs_n
-            else:
-                offs_kv_loc = tl.load(
-                    kv_indices + cur_seq_kv_start_idx + start_n + offs_n
-                )
-            offs_kv_loc = offs_kv_loc.to(tl.int64)
-            if PAGE_SIZE == 1:
-                offs_buf_k = (
-                    offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
-                offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            if EVEN_D:
-                k = tl.load(K_Buffer + offs_buf_k)
-            else:
-                k = tl.load(K_Buffer + offs_buf_k, mask=mask_d[:, None], other=0.0)
-            if BF16_DOT:
-                qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
-            else:
-                qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
-            if logit_cap > 0:
-                qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
-            else:
-                qk *= qk_scale_pre_log2
+        if UNMASKED_INTERIOR:
+            full_prefix_end = (cur_seq_len_prefix // BLOCK_N) * BLOCK_N
+            for start_n in range(0, full_prefix_end, BLOCK_N):
+                start_n = tl.multiple_of(start_n, BLOCK_N)
+                if IDENTITY_KV_INDICES:
+                    offs_kv_loc = cur_seq_kv_start_idx + start_n + offs_n
+                else:
+                    offs_kv_loc = tl.load(
+                        kv_indices + cur_seq_kv_start_idx + start_n + offs_n
+                    )
+                offs_kv_loc = offs_kv_loc.to(tl.int64)
+                if PAGE_SIZE == 1:
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                if EVEN_D:
+                    k = tl.load(K_Buffer + offs_buf_k)
+                else:
+                    k = tl.load(K_Buffer + offs_buf_k, mask=mask_d[:, None], other=0.0)
+                if BF16_DOT:
+                    qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
+                else:
+                    qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
+                if logit_cap > 0:
+                    qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
+                else:
+                    qk *= qk_scale_pre_log2
 
-            row_max = tl.max(qk, 1)
-            n_e_max = tl.maximum(row_max, e_max)
-            re_scale = tl.exp2(e_max - n_e_max)
-            p = tl.exp2(qk - n_e_max[:, None])
-            deno = deno * re_scale + tl.sum(p, 1)
+                row_max = tl.max(qk, 1)
+                n_e_max = tl.maximum(row_max, e_max)
+                re_scale = tl.exp2(e_max - n_e_max)
+                p = tl.exp2(qk - n_e_max[:, None])
+                deno = deno * re_scale + tl.sum(p, 1)
 
-            if PAGE_SIZE == 1:
-                offs_buf_v = (
-                    offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            else:
-                offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            if EVEN_D:
-                v = tl.load(V_Buffer + offs_buf_v)
-            else:
-                v = tl.load(V_Buffer + offs_buf_v, mask=mask_dv[None, :], other=0.0)
-            if BF16_DOT:
-                dot = tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
-            else:
-                dot = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
-            acc = acc * re_scale[:, None] + dot * v_scale
-            e_max = n_e_max
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                if EVEN_D:
+                    v = tl.load(V_Buffer + offs_buf_v)
+                else:
+                    v = tl.load(V_Buffer + offs_buf_v, mask=mask_dv[None, :], other=0.0)
+                acc = acc * re_scale[:, None]
+                if BF16_DOT:
+                    acc = tl.dot(p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
+                e_max = n_e_max
 
-        if full_prefix_end < cur_seq_len_prefix:
-            mask_n = (full_prefix_end + offs_n) < cur_seq_len_prefix
-            final_mask = valid_m[:, None] & mask_n[None, :]
-            if IDENTITY_KV_INDICES:
-                offs_kv_loc = cur_seq_kv_start_idx + full_prefix_end + offs_n
-            else:
-                offs_kv_loc = tl.load(
-                    kv_indices + cur_seq_kv_start_idx + full_prefix_end + offs_n,
-                    mask=mask_n,
-                    other=0,
-                )
-            offs_kv_loc = offs_kv_loc.to(tl.int64)
-            if PAGE_SIZE == 1:
-                offs_buf_k = (
-                    offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
-                offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=mask_n[None, :] if EVEN_D else (mask_n[None, :] & mask_d[:, None]),
-                other=0.0,
-            )
-            if BF16_DOT:
-                qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
-            else:
-                qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
-            if logit_cap > 0:
-                qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
-            else:
-                qk *= qk_scale_pre_log2
-            qk = tl.where(final_mask, qk, float("-inf"))
-
-            row_max = tl.max(qk, 1)
-            row_max_fixed = tl.where(row_max == float("-inf"), -1e20, row_max)
-            n_e_max = tl.maximum(row_max_fixed, e_max)
-            re_scale = tl.exp2(e_max - n_e_max)
-            p = tl.exp2(qk - n_e_max[:, None])
-            deno = deno * re_scale + tl.sum(p, 1)
-
-            if PAGE_SIZE == 1:
-                offs_buf_v = (
-                    offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            else:
-                offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=(
-                    mask_n[:, None]
+            if full_prefix_end < cur_seq_len_prefix:
+                mask_n = (full_prefix_end + offs_n) < cur_seq_len_prefix
+                if IDENTITY_KV_INDICES:
+                    offs_kv_loc = cur_seq_kv_start_idx + full_prefix_end + offs_n
+                else:
+                    offs_kv_loc = tl.load(
+                        kv_indices + cur_seq_kv_start_idx + full_prefix_end + offs_n,
+                        mask=mask_n,
+                        other=0,
+                    )
+                offs_kv_loc = offs_kv_loc.to(tl.int64)
+                if PAGE_SIZE == 1:
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=mask_n[None, :]
                     if EVEN_D
-                    else (mask_n[:, None] & mask_dv[None, :])
-                ),
-                other=0.0,
-            )
-            if BF16_DOT:
-                dot = tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
-            else:
-                dot = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
-            acc = acc * re_scale[:, None] + dot * v_scale
-            e_max = n_e_max
+                    else (mask_n[None, :] & mask_d[:, None]),
+                    other=0.0,
+                )
+                if BF16_DOT:
+                    qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
+                else:
+                    qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
+                if logit_cap > 0:
+                    qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
+                else:
+                    qk *= qk_scale_pre_log2
+                qk = tl.where(mask_n[None, :], qk, float("-inf"))
+
+                row_max = tl.max(qk, 1)
+                n_e_max = tl.maximum(row_max, e_max)
+                re_scale = tl.exp2(e_max - n_e_max)
+                p = tl.exp2(qk - n_e_max[:, None])
+                deno = deno * re_scale + tl.sum(p, 1)
+
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=(
+                        mask_n[:, None]
+                        if EVEN_D
+                        else (mask_n[:, None] & mask_dv[None, :])
+                    ),
+                    other=0.0,
+                )
+                acc = acc * re_scale[:, None]
+                if BF16_DOT:
+                    acc = tl.dot(p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
+                e_max = n_e_max
+        else:
+            for start_n in range(0, cur_seq_len_prefix, BLOCK_N):
+                start_n = tl.multiple_of(start_n, BLOCK_N)
+                mask_n = (start_n + offs_n) < cur_seq_len_prefix
+                if IDENTITY_KV_INDICES:
+                    offs_kv_loc = cur_seq_kv_start_idx + start_n + offs_n
+                else:
+                    offs_kv_loc = tl.load(
+                        kv_indices + cur_seq_kv_start_idx + start_n + offs_n,
+                        mask=mask_n,
+                        other=0,
+                    )
+                offs_kv_loc = offs_kv_loc.to(tl.int64)
+                if PAGE_SIZE == 1:
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=mask_n[None, :]
+                    if EVEN_D
+                    else (mask_n[None, :] & mask_d[:, None]),
+                    other=0.0,
+                )
+                if BF16_DOT:
+                    qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
+                else:
+                    qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
+                if logit_cap > 0:
+                    qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
+                else:
+                    qk *= qk_scale_pre_log2
+                if start_n + BLOCK_N > cur_seq_len_prefix:
+                    qk = tl.where(mask_n[None, :], qk, float("-inf"))
+
+                row_max = tl.max(qk, 1)
+                n_e_max = tl.maximum(row_max, e_max)
+                re_scale = tl.exp2(e_max - n_e_max)
+                p = tl.exp2(qk - n_e_max[:, None])
+                deno = deno * re_scale + tl.sum(p, 1)
+
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=(
+                        mask_n[:, None]
+                        if EVEN_D
+                        else (mask_n[:, None] & mask_dv[None, :])
+                    ),
+                    other=0.0,
+                )
+                acc = acc * re_scale[:, None]
+                if BF16_DOT:
+                    acc = tl.dot(p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
+                e_max = n_e_max
     else:
         for start_n in range(0, cur_seq_len_prefix, BLOCK_N):
             start_n = tl.multiple_of(start_n, BLOCK_N)
@@ -1540,7 +1640,9 @@ def _fwd_kernel_dllm_gqa_grouped(
                     )
                 k = tl.load(
                     K_Buffer + offs_buf_k,
-                    mask=mask_n[None, :] & mask_d[:, None],
+                    mask=mask_n[None, :]
+                    if EVEN_D
+                    else (mask_n[None, :] & mask_d[:, None]),
                     other=0.0,
                 )
                 if BF16_DOT:
@@ -1579,15 +1681,22 @@ def _fwd_kernel_dllm_gqa_grouped(
                     )
                 v = tl.load(
                     V_Buffer + offs_buf_v,
-                    mask=mask_n[:, None] & mask_dv[None, :],
+                    mask=mask_n[:, None]
+                    if EVEN_D
+                    else (mask_n[:, None] & mask_dv[None, :]),
                     other=0.0,
                 )
+                acc = acc * re_scale[:, None]
                 if BF16_DOT:
-                    dot = tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+                    acc = tl.dot(
+                        p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32
+                    )
                 else:
-                    dot = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
-                acc = acc * re_scale[:, None] + dot * v_scale
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
                 e_max = n_e_max
+
+    if USE_V_SCALE:
+        acc *= v_scale
 
     # Stage 2: attend to current dense extend tokens with block-causal masking
     q_last = tl.minimum(cur_seq_valid_extend - 1, (cur_q_tile + 1) * BLOCK_Q - 1)
@@ -1658,7 +1767,9 @@ def _fwd_kernel_dllm_gqa_grouped(
             mask=mask_n[:, None] if EVEN_D else (mask_n[:, None] & mask_dv[None, :]),
             other=0.0,
         )
-        acc = acc * re_scale[:, None] + tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
+        acc = tl.dot(
+            p.to(v.dtype), v, acc=acc * re_scale[:, None], out_dtype=tl.float32
+        )
         e_max = n_e_max
 
     no_kv = deno == 0.0
@@ -1732,11 +1843,12 @@ def _fwd_kernel_dllm_splitkv_stage1(
     PAGE_SIZE: tl.constexpr = 1,
     IDENTITY_KV_INDICES: tl.constexpr = False,
     BF16_DOT: tl.constexpr = False,
+    USE_V_SCALE: tl.constexpr = False,
 ):
-    """Split-KV + GQA-grouped Block-Causal Stage 1 kernel (unmasked interior)."""
-    cur_seq = tl.program_id(0)
+    """Split-KV + GQA-grouped Block-Causal Stage 1 kernel (L2-swizzled + zero-spill)."""
+    q_split_pid = tl.program_id(0)
     cur_kv_head = tl.program_id(1)
-    q_split_pid = tl.program_id(2)
+    cur_seq = tl.program_id(2)
     LOG2E: tl.constexpr = 1.4426950408889634
 
     cur_q_tile = q_split_pid // NUM_KV_SPLITS
@@ -1759,8 +1871,12 @@ def _fwd_kernel_dllm_splitkv_stage1(
     cur_head = cur_kv_head * KV_GROUP_NUM + q_head_in_group
 
     mask_m = q_rel < cur_seq_len_extend
-    mask_d = offs_d < Lq
-    mask_dv = offs_dv < Lv
+    if EVEN_D:
+        mask_d = None
+        mask_dv = None
+    else:
+        mask_d = offs_d < Lq
+        mask_dv = offs_dv < Lv
 
     cur_seq_valid_extend = cur_seq_len_extend
     if HAS_VALID_EXTEND_LENS:
@@ -1782,9 +1898,14 @@ def _fwd_kernel_dllm_splitkv_stage1(
 
     valid_m = q_rel < cur_seq_valid_extend if HAS_VALID_EXTEND_LENS else mask_m
 
-    # Partition prefix [0, cur_seq_len_prefix) into NUM_KV_SPLITS BLOCK_N-aligned slices
+    # Partition prefix [0, cur_seq_len_prefix) into NUM_KV_SPLITS BLOCK_N-aligned slices.
+    # Enforce >= 512 prefix tokens per active split so CUDA Graphs captured with
+    # large NUM_KV_SPLITS collapse cleanly onto split 0 when replayed at short prefixes!
     num_prefix_blocks = tl.cdiv(cur_seq_len_prefix, BLOCK_N)
-    blocks_per_split = tl.cdiv(num_prefix_blocks, NUM_KV_SPLITS)
+    min_blks_per_split: tl.constexpr = 512 // BLOCK_N if 512 >= BLOCK_N else 1
+    blocks_per_split = tl.maximum(
+        tl.cdiv(num_prefix_blocks, NUM_KV_SPLITS), min_blks_per_split
+    )
     split_blk_start = cur_split * blocks_per_split
     split_blk_end = tl.minimum(split_blk_start + blocks_per_split, num_prefix_blocks)
     prefix_start = split_blk_start * BLOCK_N
@@ -1823,153 +1944,237 @@ def _fwd_kernel_dllm_splitkv_stage1(
     qk_scale_log2 = sm_scale * LOG2E
     qk_scale_pre_log2 = sm_scale * k_scale * LOG2E
 
-    # Prefix slice assigned to this split (split unmasked interior + tail when no SWA)
+    # Prefix slice assigned to this split:
+    # - D <= 128: unmasked interior + tail (vectorized 128-bit cp.async)
+    # - D > 128: single unified loop (0 spills on D=256!)
+    UNMASKED_INTERIOR: tl.constexpr = BLOCK_DMODEL <= 128
     if SLIDING_WINDOW_SIZE <= 0:
-        full_end = prefix_start + ((prefix_end - prefix_start) // BLOCK_N) * BLOCK_N
-        for start_n in range(prefix_start, full_end, BLOCK_N):
-            start_n = tl.multiple_of(start_n, BLOCK_N)
-            if IDENTITY_KV_INDICES:
-                offs_kv_loc = cur_seq_kv_start_idx + start_n + offs_n
-            else:
-                offs_kv_loc = tl.load(
-                    kv_indices + cur_seq_kv_start_idx + start_n + offs_n
-                )
-            offs_kv_loc = offs_kv_loc.to(tl.int64)
-            if PAGE_SIZE == 1:
-                offs_buf_k = (
-                    offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
-                offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            if EVEN_D:
-                k = tl.load(K_Buffer + offs_buf_k)
-            else:
-                k = tl.load(K_Buffer + offs_buf_k, mask=mask_d[:, None], other=0.0)
-            if BF16_DOT:
-                qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
-            else:
-                qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
-            if logit_cap > 0:
-                qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
-            else:
-                qk *= qk_scale_pre_log2
+        if UNMASKED_INTERIOR:
+            full_end = prefix_start + ((prefix_end - prefix_start) // BLOCK_N) * BLOCK_N
+            for start_n in range(prefix_start, full_end, BLOCK_N):
+                start_n = tl.multiple_of(start_n, BLOCK_N)
+                if IDENTITY_KV_INDICES:
+                    offs_kv_loc = cur_seq_kv_start_idx + start_n + offs_n
+                else:
+                    offs_kv_loc = tl.load(
+                        kv_indices + cur_seq_kv_start_idx + start_n + offs_n
+                    )
+                offs_kv_loc = offs_kv_loc.to(tl.int64)
+                if PAGE_SIZE == 1:
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                if EVEN_D:
+                    k = tl.load(K_Buffer + offs_buf_k)
+                else:
+                    k = tl.load(K_Buffer + offs_buf_k, mask=mask_d[:, None], other=0.0)
+                if BF16_DOT:
+                    qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
+                else:
+                    qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
+                if logit_cap > 0:
+                    qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
+                else:
+                    qk *= qk_scale_pre_log2
 
-            row_max = tl.max(qk, 1)
-            n_e_max = tl.maximum(row_max, e_max)
-            re_scale = tl.exp2(e_max - n_e_max)
-            p = tl.exp2(qk - n_e_max[:, None])
-            deno = deno * re_scale + tl.sum(p, 1)
+                row_max = tl.max(qk, 1)
+                n_e_max = tl.maximum(row_max, e_max)
+                re_scale = tl.exp2(e_max - n_e_max)
+                p = tl.exp2(qk - n_e_max[:, None])
+                deno = deno * re_scale + tl.sum(p, 1)
 
-            if PAGE_SIZE == 1:
-                offs_buf_v = (
-                    offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            else:
-                offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            if EVEN_D:
-                v = tl.load(V_Buffer + offs_buf_v)
-            else:
-                v = tl.load(V_Buffer + offs_buf_v, mask=mask_dv[None, :], other=0.0)
-            if BF16_DOT:
-                dot = tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
-            else:
-                dot = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
-            acc = acc * re_scale[:, None] + dot * v_scale
-            e_max = n_e_max
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                if EVEN_D:
+                    v = tl.load(V_Buffer + offs_buf_v)
+                else:
+                    v = tl.load(V_Buffer + offs_buf_v, mask=mask_dv[None, :], other=0.0)
+                acc = acc * re_scale[:, None]
+                if BF16_DOT:
+                    acc = tl.dot(p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
+                e_max = n_e_max
 
-        if full_end < prefix_end:
-            mask_n = (full_end + offs_n) < prefix_end
-            final_mask = valid_m[:, None] & mask_n[None, :]
-            if IDENTITY_KV_INDICES:
-                offs_kv_loc = cur_seq_kv_start_idx + full_end + offs_n
-            else:
-                offs_kv_loc = tl.load(
-                    kv_indices + cur_seq_kv_start_idx + full_end + offs_n,
-                    mask=mask_n,
-                    other=0,
-                )
-            offs_kv_loc = offs_kv_loc.to(tl.int64)
-            if PAGE_SIZE == 1:
-                offs_buf_k = (
-                    offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
-                offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
-                )
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=mask_n[None, :] if EVEN_D else (mask_n[None, :] & mask_d[:, None]),
-                other=0.0,
-            )
-            if BF16_DOT:
-                qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
-            else:
-                qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
-            if logit_cap > 0:
-                qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
-            else:
-                qk *= qk_scale_pre_log2
-            qk = tl.where(final_mask, qk, float("-inf"))
-
-            row_max = tl.max(qk, 1)
-            row_max_fixed = tl.where(row_max == float("-inf"), -1e20, row_max)
-            n_e_max = tl.maximum(row_max_fixed, e_max)
-            re_scale = tl.exp2(e_max - n_e_max)
-            p = tl.exp2(qk - n_e_max[:, None])
-            deno = deno * re_scale + tl.sum(p, 1)
-
-            if PAGE_SIZE == 1:
-                offs_buf_v = (
-                    offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            else:
-                offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
-                )
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=(
-                    mask_n[:, None]
+            if full_end < prefix_end:
+                mask_n = (full_end + offs_n) < prefix_end
+                if IDENTITY_KV_INDICES:
+                    offs_kv_loc = cur_seq_kv_start_idx + full_end + offs_n
+                else:
+                    offs_kv_loc = tl.load(
+                        kv_indices + cur_seq_kv_start_idx + full_end + offs_n,
+                        mask=mask_n,
+                        other=0,
+                    )
+                offs_kv_loc = offs_kv_loc.to(tl.int64)
+                if PAGE_SIZE == 1:
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=mask_n[None, :]
                     if EVEN_D
-                    else (mask_n[:, None] & mask_dv[None, :])
-                ),
-                other=0.0,
-            )
-            if BF16_DOT:
-                dot = tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
-            else:
-                dot = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
-            acc = acc * re_scale[:, None] + dot * v_scale
-            e_max = n_e_max
+                    else (mask_n[None, :] & mask_d[:, None]),
+                    other=0.0,
+                )
+                if BF16_DOT:
+                    qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
+                else:
+                    qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
+                if logit_cap > 0:
+                    qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
+                else:
+                    qk *= qk_scale_pre_log2
+                qk = tl.where(mask_n[None, :], qk, float("-inf"))
+
+                row_max = tl.max(qk, 1)
+                n_e_max = tl.maximum(row_max, e_max)
+                re_scale = tl.exp2(e_max - n_e_max)
+                p = tl.exp2(qk - n_e_max[:, None])
+                deno = deno * re_scale + tl.sum(p, 1)
+
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=(
+                        mask_n[:, None]
+                        if EVEN_D
+                        else (mask_n[:, None] & mask_dv[None, :])
+                    ),
+                    other=0.0,
+                )
+                acc = acc * re_scale[:, None]
+                if BF16_DOT:
+                    acc = tl.dot(p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
+                e_max = n_e_max
+        else:
+            for start_n in range(prefix_start, prefix_end, BLOCK_N):
+                start_n = tl.multiple_of(start_n, BLOCK_N)
+                mask_n = (start_n + offs_n) < prefix_end
+                if IDENTITY_KV_INDICES:
+                    offs_kv_loc = cur_seq_kv_start_idx + start_n + offs_n
+                else:
+                    offs_kv_loc = tl.load(
+                        kv_indices + cur_seq_kv_start_idx + start_n + offs_n,
+                        mask=mask_n,
+                        other=0,
+                    )
+                offs_kv_loc = offs_kv_loc.to(tl.int64)
+                if PAGE_SIZE == 1:
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=mask_n[None, :]
+                    if EVEN_D
+                    else (mask_n[None, :] & mask_d[:, None]),
+                    other=0.0,
+                )
+                if BF16_DOT:
+                    qk = tl.dot(q, k.to(q.dtype), out_dtype=tl.float32)
+                else:
+                    qk = tl.dot(q.to(k.dtype), k, out_dtype=tl.float32)
+                if logit_cap > 0:
+                    qk = logit_cap * tanh((qk * (sm_scale * k_scale)) / logit_cap) * LOG2E
+                else:
+                    qk *= qk_scale_pre_log2
+                if start_n + BLOCK_N > prefix_end:
+                    qk = tl.where(mask_n[None, :], qk, float("-inf"))
+
+                row_max = tl.max(qk, 1)
+                n_e_max = tl.maximum(row_max, e_max)
+                re_scale = tl.exp2(e_max - n_e_max)
+                p = tl.exp2(qk - n_e_max[:, None])
+                deno = deno * re_scale + tl.sum(p, 1)
+
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=(
+                        mask_n[:, None]
+                        if EVEN_D
+                        else (mask_n[:, None] & mask_dv[None, :])
+                    ),
+                    other=0.0,
+                )
+                acc = acc * re_scale[:, None]
+                if BF16_DOT:
+                    acc = tl.dot(p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
+                e_max = n_e_max
     else:
         for start_n in range(prefix_start, prefix_end, BLOCK_N):
             start_n = tl.multiple_of(start_n, BLOCK_N)
@@ -2007,7 +2212,9 @@ def _fwd_kernel_dllm_splitkv_stage1(
                     )
                 k = tl.load(
                     K_Buffer + offs_buf_k,
-                    mask=mask_n[None, :] & mask_d[:, None],
+                    mask=mask_n[None, :]
+                    if EVEN_D
+                    else (mask_n[None, :] & mask_d[:, None]),
                     other=0.0,
                 )
                 if BF16_DOT:
@@ -2046,15 +2253,22 @@ def _fwd_kernel_dllm_splitkv_stage1(
                     )
                 v = tl.load(
                     V_Buffer + offs_buf_v,
-                    mask=mask_n[:, None] & mask_dv[None, :],
+                    mask=mask_n[:, None]
+                    if EVEN_D
+                    else (mask_n[:, None] & mask_dv[None, :]),
                     other=0.0,
                 )
+                acc = acc * re_scale[:, None]
                 if BF16_DOT:
-                    dot = tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+                    acc = tl.dot(
+                        p.to(q.dtype), v.to(q.dtype), acc=acc, out_dtype=tl.float32
+                    )
                 else:
-                    dot = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
-                acc = acc * re_scale[:, None] + dot * v_scale
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, out_dtype=tl.float32)
                 e_max = n_e_max
+
+    if USE_V_SCALE:
+        acc *= v_scale
 
     # Split 0 also computes Stage 2 (dense block-causal extend tokens) while Q is hot
     if cur_split == 0:
@@ -2124,8 +2338,8 @@ def _fwd_kernel_dllm_splitkv_stage1(
                 ),
                 other=0.0,
             )
-            acc = acc * re_scale[:, None] + tl.dot(
-                p.to(v.dtype), v, out_dtype=tl.float32
+            acc = tl.dot(
+                p.to(v.dtype), v, acc=acc * re_scale[:, None], out_dtype=tl.float32
             )
             e_max = n_e_max
 
@@ -2168,10 +2382,16 @@ def _fwd_kernel_dllm_splitkv_reduce(
     stride_oh,
     total_q,
     NUM_KV_SPLITS: tl.constexpr,
+    SPLITS_POW2: tl.constexpr,
     Lv: tl.constexpr,
     BLOCK_DV: tl.constexpr,
 ):
-    """Merge NUM_KV_SPLITS base-2 LSE partials into final O_Extend."""
+    """Vectorized merge of NUM_KV_SPLITS base-2 LSE partials into final O_Extend.
+
+    Pre-loads all split LSEs once to find global_max, skips HBM reads of
+    Partial_O for inactive (-inf) splits (fast path when CUDA-Graph short-prefix
+    coalescing collapses work onto split 0).
+    """
     tok_id = tl.program_id(0)
     head_id = tl.program_id(1)
     if tok_id >= total_q:
@@ -2183,24 +2403,34 @@ def _fwd_kernel_dllm_splitkv_reduce(
     lse_base = tok_id * stride_plse_tok + head_id * stride_plse_h
     po_base = tok_id * stride_po_tok + head_id * stride_po_h
 
+    offs_s = tl.arange(0, SPLITS_POW2)
+    s_mask = offs_s < NUM_KV_SPLITS
+    lse_vec = tl.load(
+        Partial_LSE + lse_base + offs_s, mask=s_mask, other=float("-inf")
+    )
+    global_max = tl.max(lse_vec, axis=0)
+
+    if global_max == float("-inf"):
+        tl.store(
+            O_Extend + tok_id * stride_obs + head_id * stride_oh + offs_dv,
+            tl.zeros([BLOCK_DV], dtype=tl.float32),
+            mask=mask_dv,
+        )
+        return
+
     acc = tl.zeros([BLOCK_DV], dtype=tl.float32)
     deno = tl.full((), 0.0, dtype=tl.float32)
-    e_max = tl.full((), float("-inf"), dtype=tl.float32)
-
     for s in tl.static_range(NUM_KV_SPLITS):
         lse_s = tl.load(Partial_LSE + lse_base + s)
         if lse_s > float("-inf"):
+            w_s = tl.exp2(lse_s - global_max)
             o_s = tl.load(
                 Partial_O + po_base + s * stride_po_split + offs_dv,
                 mask=mask_dv,
                 other=0.0,
             )
-            n_max = tl.maximum(e_max, lse_s)
-            w_old = tl.where(e_max > float("-inf"), tl.exp2(e_max - n_max), 0.0)
-            w_new = tl.exp2(lse_s - n_max)
-            acc = acc * w_old + o_s * w_new
-            deno = deno * w_old + w_new
-            e_max = n_max
+            acc += o_s * w_s
+            deno += w_s
 
     out = tl.where(deno > 0.0, acc / tl.where(deno > 0.0, deno, 1.0), 0.0)
     tl.store(
@@ -2564,11 +2794,19 @@ def extend_attention_fwd(
             )
             return
 
-        # 1) Split-KV + GQA-Grouped fast path for long-prefix decode (SM80-tuned tiles).
-        #    Strictly bans register-spill combos (BM=128/BN=128/w=4 and D=256 BM=64/w=4),
-        #    and gates Split-KV so short prefixes (e.g. P=512/1024 on D=128) stay single-launch.
+        # 1) Split-KV + GQA-Grouped fast path for long-prefix decode (SM80/SM86/SM89-aware).
+        #    Zero-spill MMA accumulator fusion + L2-swizzled grid (q_split, kv_head, seq).
+        use_v_scale = isinstance(v_scale, torch.Tensor) or float(v_scale) != 1.0
+        dev_idx = (
+            torch.cuda.current_device()
+            if q_extend.device.index is None
+            else q_extend.device.index
+        )
+        sm_count, max_optin_smem = _dllm_device_props(dev_idx)
+        sm86_smem_cap = max_optin_smem < 110000
+
         if can_gqa_group and (use_gqa_grouped is not False):
-            min_split_prefix = 1536 if Lq <= 128 else 768
+            min_split_prefix = 1536 if Lq <= 128 else 1280
             want_split = (
                 (dllm_num_kv_splits is not None and int(dllm_num_kv_splits) >= 2)
                 or (
@@ -2583,8 +2821,13 @@ def extend_attention_fwd(
                     # when there are >=4 base CTAs; use BM=64/BN=128/w=4 for tiny bs=1 R=1.
                     bq_128 = max(1, 128 // kv_group_num)
                     nq_128 = triton.cdiv(max_len_extend, bq_128)
-                    if max_len_extend >= bq_128 and (batch_size * num_kv_heads * nq_128) >= 4:
-                        s_bm, s_bn, s_nw, s_ns = 128, 128, 8, 2
+                    if (
+                        max_len_extend >= bq_128
+                        and (batch_size * num_kv_heads * nq_128) >= 4
+                    ):
+                        s_bm = 128
+                        s_bn = 64 if sm86_smem_cap else 128
+                        s_nw, s_ns = 8, 2
                         block_q = bq_128
                         num_q_tiles = nq_128
                     else:
@@ -2593,55 +2836,65 @@ def extend_attention_fwd(
                             block_q = max(1, triton.next_power_of_2(max_len_extend))
                         s_bm = max(16, block_q * kv_group_num)
                         block_q = s_bm // kv_group_num
-                        s_bn, s_nw, s_ns = 128, 4, 2
+                        s_bn = 64 if sm86_smem_cap else 128
+                        s_nw, s_ns = 4, 2
                         num_q_tiles = triton.cdiv(max_len_extend, block_q)
                 else:
-                    # Clover D=256: BM=64/BN=64/w=8/st=2 eliminates spill & cuts KV reads 2x;
-                    # drop to BM=32/BN=64/w=4/st=2 only for tiny bs=1 R=1 (base_ctas_64 <= 4).
+                    # Clover D=256: zero-spill BM=64/BN=32/w=4 (68 KB, 2 CTAs/SM on SM80 &
+                    # SM86/SM89 safe) wins at medium/high base_ctas; BM=64/BN=64/w=8 (104 KB)
+                    # wins at tiny base_ctas on SM80+ (>110 KB opt-in smem).
                     bq_64 = max(1, 64 // kv_group_num)
                     nq_64 = triton.cdiv(max_len_extend, bq_64)
-                    if max_len_extend >= bq_64 and (batch_size * num_kv_heads * nq_64) > 4:
-                        s_bm, s_bn, s_nw, s_ns = 64, 64, 8, 2
+                    base_ctas_64 = batch_size * num_kv_heads * nq_64
+                    if max_len_extend >= bq_64 and base_ctas_64 > 4:
                         block_q = bq_64
                         num_q_tiles = nq_64
+                        if sm86_smem_cap or base_ctas_64 >= 32:
+                            s_bm, s_bn, s_nw, s_ns = 64, 32, 4, 2
+                        else:
+                            s_bm, s_bn, s_nw, s_ns = 64, 64, 8, 2
                     else:
                         block_q = max(1, 32 // kv_group_num)
                         if max_len_extend < block_q:
                             block_q = max(1, triton.next_power_of_2(max_len_extend))
                         s_bm = max(16, block_q * kv_group_num)
                         block_q = s_bm // kv_group_num
-                        s_bn, s_nw, s_ns = 64, 4, 2
+                        s_bn = 32 if sm86_smem_cap else 64
+                        s_nw, s_ns = 4, 2
                         num_q_tiles = triton.cdiv(max_len_extend, block_q)
-                    # SM86/SM89 (RTX 3090/4090) cap opt-in shared memory at 101 KB
-                    # vs A100's 164 KB; halve BN for D=256 so 2-stage pipelining fits.
-                    if (
-                        torch.cuda.get_device_properties(
-                            q_extend.device
-                        ).shared_memory_per_block_optin
-                        < 110000
-                    ):
-                        s_bn = 32
 
                 base_ctas = batch_size * num_kv_heads * num_q_tiles
                 if dllm_num_kv_splits is not None:
                     num_splits = int(dllm_num_kv_splits)
-                elif base_ctas <= 128:
-                    # Wave-aware CTA target: eliminate SM tail-wave bubbles up to base_ctas=128
-                    # while keeping >=256 (or >=512 at high base_ctas) prefix tokens per split.
-                    if base_ctas <= 32:
-                        target_ctas = 256
-                        min_tok_per_split = 256
-                    else:
-                        target_ctas = 512 if est_prefix >= 2048 else 256
-                        min_tok_per_split = 512
-                    ideal_splits = max(1, target_ctas // max(1, base_ctas))
-                    max_useful_splits = max(1, est_prefix // min_tok_per_split)
-                    raw_splits = min(16, ideal_splits, max_useful_splits)
-                    num_splits = (
-                        1 << (raw_splits.bit_length() - 1) if raw_splits >= 2 else 1
-                    )
                 else:
-                    num_splits = 1
+                    # SM-aware Split-KV heuristic:
+                    # - Avoid Split-KV launch/reduce overhead when LLaDA2 D=128 already
+                    #   saturates or has moderate prefix (e.g. bs=1 R=4 p=2048, bs=8 R=2 p=2048).
+                    # - Allow S=2 even up to base_ctas <= 256 on Clover D=256 long prefix (>=4096)
+                    #   where 2-way split cuts wave latency 2x (e.g. bs=8 R=4 p=8192).
+                    max_split_base = (
+                        256
+                        if (Lq > 128 and est_prefix >= 4096)
+                        else max(128, sm_count)
+                    )
+                    if base_ctas <= max_split_base:
+                        if base_ctas <= 32:
+                            target_ctas = max(256, 2 * sm_count)
+                            min_tok_per_split = 512 if (Lq <= 128 and base_ctas >= 16) else 256
+                        elif base_ctas <= 128:
+                            target_ctas = max(256, 4 * sm_count) if est_prefix >= 2048 else max(256, 2 * sm_count)
+                            min_tok_per_split = 2048 if (Lq <= 128 and base_ctas >= 48) else 512
+                        else:
+                            target_ctas = max(512, 4 * sm_count)
+                            min_tok_per_split = 2048
+                        ideal_splits = max(1, target_ctas // max(1, base_ctas))
+                        max_useful_splits = max(1, est_prefix // min_tok_per_split)
+                        raw_splits = min(16, ideal_splits, max_useful_splits)
+                        num_splits = (
+                            1 << (raw_splits.bit_length() - 1) if raw_splits >= 2 else 1
+                        )
+                    else:
+                        num_splits = 1
 
                 if num_splits >= 2:
                     total_q = q_extend.shape[0]
@@ -2665,7 +2918,8 @@ def extend_attention_fwd(
                             dtype=torch.float32,
                             device=q_extend.device,
                         )
-                    split_grid = (batch_size, num_kv_heads, num_q_tiles * num_splits)
+                    # L2-swizzled grid: (num_q_tiles * num_splits, num_kv_heads, batch_size)
+                    split_grid = (num_q_tiles * num_splits, num_kv_heads, batch_size)
                     _fwd_kernel_dllm_splitkv_stage1[split_grid](
                         q_extend,
                         k_extend,
@@ -2717,9 +2971,11 @@ def extend_attention_fwd(
                         PAGE_SIZE=page_size,
                         IDENTITY_KV_INDICES=identity_kv_indices,
                         BF16_DOT=bf16_dot,
+                        USE_V_SCALE=use_v_scale,
                         num_warps=s_nw,
                         num_stages=s_ns,
                     )
+                    splits_pow2 = max(2, triton.next_power_of_2(num_splits))
                     _fwd_kernel_dllm_splitkv_reduce[(total_q, head_num)](
                         partial_o,
                         partial_lse,
@@ -2733,6 +2989,7 @@ def extend_attention_fwd(
                         o_extend.stride(1),
                         total_q,
                         NUM_KV_SPLITS=num_splits,
+                        SPLITS_POW2=splits_pow2,
                         Lv=Lv,
                         BLOCK_DV=BLOCK_DV,
                         num_warps=2 if Lv <= 128 else 4,
@@ -2755,7 +3012,9 @@ def extend_attention_fwd(
                 nq_128 = triton.cdiv(max_len_extend, bq_128)
                 # Use BM=128/BN=128/w=8 when enough CTAs (halves KV reads); BM=64/BN=128/w=4 otherwise.
                 if max_len_extend >= bq_128 and (batch_size * num_kv_heads * nq_128) >= 32:
-                    grouped_block_m, grouped_block_n, g_nw, g_ns = 128, 128, 8, 2
+                    grouped_block_m = 128
+                    grouped_block_n = 64 if sm86_smem_cap else 128
+                    g_nw, g_ns = 8, 2
                     block_q = bq_128
                 else:
                     block_q = max(1, 64 // kv_group_num)
@@ -2763,19 +3022,39 @@ def extend_attention_fwd(
                         block_q = max(1, triton.next_power_of_2(max_len_extend))
                     grouped_block_m = max(16, block_q * kv_group_num)
                     block_q = grouped_block_m // kv_group_num
-                    grouped_block_n, g_nw, g_ns = 128, 4, 2
+                    grouped_block_n = 64 if sm86_smem_cap else 128
+                    g_nw, g_ns = 4, 2
             else:
-                # Clover D=256: BM=32/BN=32/w=4/st=2 avoids BM=32/BN=64 & BM=64/w=4 spills!
-                block_q = max(1, 32 // kv_group_num)
-                if max_len_extend < block_q:
-                    block_q = max(1, triton.next_power_of_2(max_len_extend))
-                grouped_block_m = max(16, block_q * kv_group_num)
-                block_q = grouped_block_m // kv_group_num
-                grouped_block_n, g_nw, g_ns = 32, 4, 2
+                # Clover D=256 (zero-spill after MMA v_scale fusion!):
+                # - BM=64/BN=64/w=8 (104 KB, SM80+) wins at moderate CTA counts (e.g. bs=32 R=1).
+                # - BM=64/BN=32/w=4 (68 KB, 2 CTAs/SM on SM80 & SM86/SM89 safe) wins at high CTA
+                #   counts (e.g. R>=2 / bs=32 R=4 -> 2.41x speedup over BM32/BN32/w4!).
+                bq_64 = max(1, 64 // kv_group_num)
+                nq_64 = triton.cdiv(max_len_extend, bq_64)
+                base_ctas_64 = batch_size * num_kv_heads * nq_64
+                if max_len_extend >= bq_64 and base_ctas_64 >= 16:
+                    block_q = bq_64
+                    grouped_block_m = 64
+                    if (
+                        not sm86_smem_cap
+                        and max_len_extend <= 64
+                        and base_ctas_64 <= 3 * sm_count
+                    ):
+                        grouped_block_n, g_nw, g_ns = 64, 8, 2
+                    else:
+                        grouped_block_n, g_nw, g_ns = 32, 4, 2
+                else:
+                    block_q = max(1, 32 // kv_group_num)
+                    if max_len_extend < block_q:
+                        block_q = max(1, triton.next_power_of_2(max_len_extend))
+                    grouped_block_m = max(16, block_q * kv_group_num)
+                    block_q = grouped_block_m // kv_group_num
+                    grouped_block_n, g_nw, g_ns = 32, 4, 2
+            # L2-swizzled grid: (num_q_tiles, num_kv_heads, batch_size)
             grouped_grid = (
-                batch_size,
-                num_kv_heads,
                 triton.cdiv(max_len_extend, block_q),
+                num_kv_heads,
+                batch_size,
             )
             _fwd_kernel_dllm_gqa_grouped[grouped_grid](
                 q_extend,
@@ -2824,6 +3103,7 @@ def extend_attention_fwd(
                 PAGE_SIZE=page_size,
                 IDENTITY_KV_INDICES=identity_kv_indices,
                 BF16_DOT=bf16_dot,
+                USE_V_SCALE=use_v_scale,
                 num_warps=g_nw,
                 num_stages=g_ns,
             )

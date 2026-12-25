@@ -484,6 +484,62 @@ class TestDllmBlockCausalTriton(unittest.TestCase):
         self.assertFalse(torch.isnan(o).any().item())
         self.assertLess((o.float() - ref_zero.float()).abs().max().item(), 2.5e-2)
 
+        # Replay 3: short prefix (P=128 and P=512) -> tests runtime split coalescing onto split 0!
+        for p_short in (128, 512):
+            kv_indptr.copy_(
+                torch.tensor([0, p_short, 2 * p_short], dtype=torch.int32, device=device)
+            )
+            o.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize()
+            ref_short = _torch_ref_block_causal_extend(
+                q, k, v, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices, B, page_size=1
+            )
+            self.assertFalse(torch.isnan(o).any().item())
+            self.assertLess(
+                (o.float() - ref_short.float()).abs().max().item(),
+                2.5e-2,
+                f"Split-KV CG short-prefix coalescing failed at P={p_short}",
+            )
+
+    def test_v_scale_non_unit_and_l2_swizzle_d256_high_batch(self):
+        """Verify postponed USE_V_SCALE scaling and L2-swizzled BM=64 D=256 path."""
+        from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
+
+        torch.manual_seed(777)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        bs, P, R, B = 8, 2048, 4, 32
+        ext = R * B
+        hq, hkv, d = 16, 2, 256
+        tot_q = bs * ext
+        tot_p = bs * P
+
+        q = torch.randn((tot_q, hq, d), device=device, dtype=dtype)
+        k = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        v = torch.randn((tot_q, hkv, d), device=device, dtype=dtype)
+        k_buf = torch.randn((tot_p, hkv, d), device=device, dtype=dtype)
+        v_buf = torch.randn((tot_p, hkv, d), device=device, dtype=dtype)
+        qo_indptr = torch.arange(0, tot_q + 1, ext, dtype=torch.int32, device=device)
+        kv_indptr = torch.arange(0, tot_p + 1, P, dtype=torch.int32, device=device)
+        kv_indices = torch.arange(tot_p, dtype=torch.int64, device=device)
+
+        v_scale = 0.37
+        ref = _torch_ref_block_causal_extend(
+            q, k, v, k_buf, v_buf * v_scale, qo_indptr, kv_indptr, kv_indices, B, page_size=1
+        )
+        for splits in (1, 2):
+            o = torch.full_like(q, float("nan"))
+            extend_attention_fwd(
+                q, k, v, o, k_buf, v_buf, qo_indptr, kv_indptr, kv_indices,
+                None, False, None, ext, 1.0, v_scale,
+                page_size=1, is_block_causal=True, dllm_block_size=B,
+                max_prefix_len=P, dllm_num_kv_splits=splits,
+            )
+            self.assertFalse(torch.isnan(o).any().item())
+            err = (o.float() - ref.float()).abs().max().item()
+            self.assertLess(err, 2.5e-2, f"D=256 high-batch splits={splits} v_scale err={err}")
+
     def test_zero_write_kv_store_skip_neg(self):
         from sglang.kernels.ops.kvcache.dllm_kv_store import store_kv_cache_skip_neg
 

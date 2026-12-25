@@ -2485,7 +2485,7 @@ class TritonAttnBackend(AttentionBackend):
                 kwargs["causal_prefix_lens"] = (
                     self.forward_metadata.dllm_causal_prefix_lens
                 )
-            if self.forward_metadata.dllm_max_prefix_len >= 256:
+            if self.forward_metadata.dllm_max_prefix_len >= 1024:
                 q_ext = args[0]
                 v_ext = args[2]
                 o_buf, lse_buf = self._get_dllm_split_scratch(
