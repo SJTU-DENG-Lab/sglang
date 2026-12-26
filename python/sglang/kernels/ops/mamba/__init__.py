@@ -96,7 +96,28 @@ def causal_conv1d_update(
     )
 
 
-__all__ = ["causal_conv1d_fwd", "causal_conv1d_update"]
+def clover_parallel_causal_conv(*args, **kwargs):
+    """Clover parallel causal conv1d forward with non-mutating verify snapshots."""
+    return get_kernel("mamba.clover_parallel_causal_conv", KernelBackend.TRITON)(
+        *args, **kwargs
+    )
+
+
+def supports_clover_parallel_causal_conv(*args, **kwargs) -> bool:
+    """Return whether clover_parallel_causal_conv supports the given tensors."""
+    from sglang.kernels.ops.mamba.clover_verify_conv import (
+        supports_clover_parallel_causal_conv as _supports,
+    )
+
+    return _supports(*args, **kwargs)
+
+
+__all__ = [
+    "causal_conv1d_fwd",
+    "causal_conv1d_update",
+    "clover_parallel_causal_conv",
+    "supports_clover_parallel_causal_conv",
+]
 
 
 # Vendored mamba_ssm-derived kernels relocated in Phase 2.5 (RFC #29630).
@@ -131,3 +152,16 @@ for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
         f"mamba.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module="kda_prefill_track"
     )
 del _fn
+
+register_op(
+    "mamba.clover_local_memory_conv",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="clover_multiblock_conv_triton",
+)
+register_op(
+    "mamba.clover_parallel_causal_conv",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="clover_verify_conv",
+)

@@ -1316,6 +1316,7 @@ class Scheduler(
             envs.SGLANG_ENABLE_PP_SPEC.get()
             and get_parallel().pp_size > 1
             and get_parallel().pp_rank != get_parallel().pp_size - 1
+            and not self.spec_algorithm.is_clover()
         ):
             # PP+spec: the draft model (MTP layer) needs final hidden states and
             # the lm_head, both of which live on the last PP stage only.
@@ -4235,6 +4236,18 @@ class Scheduler(
                     self._add_request_to_queue(req)
                     return
 
+        if self.spec_algorithm.is_clover():
+            from sglang.srt.speculative.clover_config import validate_clover_request
+
+            error_msg = validate_clover_request(
+                req, generation_config=self.model_config.hf_generation_config
+            )
+            if error_msg is not None:
+                req.set_finish_with_abort(error_msg)
+                self.init_req_max_new_tokens(req)
+                self._add_request_to_queue(req)
+                return
+
         if self.spec_algorithm.is_uno():
             error_msg = validate_uno_request(req)
             if error_msg is not None:
@@ -5346,7 +5359,21 @@ class Scheduler(
         if self._elastic_scale_down_in_transition():
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
-        if self.dllm_config is not None:
+        # Under Clover PP, a microbatch that finished Pass 1 (CLOVER_DRAFT)
+        # holds CloverVerifyRelayInput and must run Pass 2 (CLOVER_VERIFY)
+        # immediately before accepting/merging new prefills or re-running
+        # prepare_for_decode (avoiding double KV/tracking allocation).
+        clover_verify_pending = False
+        if self.spec_algorithm.is_clover() and not running_batch.is_empty():
+            from sglang.srt.speculative.clover_info import CloverVerifyRelayInput
+
+            clover_verify_pending = isinstance(
+                running_batch.spec_info, CloverVerifyRelayInput
+            )
+
+        if clover_verify_pending:
+            new_batch = None
+        elif self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
             new_batch = None
@@ -5372,6 +5399,17 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+        elif clover_verify_pending:
+            # Pass 2 (CLOVER_VERIFY): reuse Pass 1's allocated KV headroom and
+            # decode_tracking plan directly without calling prepare_for_decode.
+            from sglang.srt.model_executor.forward_mode import ForwardMode
+
+            running_batch.forward_mode = ForwardMode.DECODE
+            if running_batch.spec_info.decode_tracking is not None:
+                running_batch.decode_tracking = running_batch.spec_info.decode_tracking
+            if running_batch.seq_lens_cpu is not None:
+                running_batch.seq_lens_sum = int(running_batch.seq_lens_cpu.sum())
+            ret = running_batch
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
@@ -6696,6 +6734,21 @@ class Scheduler(
                         batch.spec_info.dsa_topk_indices is not None
                     )
                     batch.spec_info.future_indices = future_indices
+            elif batch.spec_algorithm.is_clover() and get_parallel().pp_size > 1:
+                # Two-phase Clover PP: every stage owns CloverWorker and runs
+                # its local layers for Prefill, Pass 1 (CLOVER_DRAFT), or
+                # Pass 2 (CLOVER_VERIFY). Forward isolation preserves the
+                # launch-time SB snapshot until the PP output ring relays the
+                # phase result back to all stages symmetrically.
+                self.resolve_forward_inputs(batch, self.future_map)
+                with self._forward_isolation(batch, overlap=False):
+                    batch_result = self.model_worker.forward_batch_generation(
+                        batch, pp_proxy_tensors=pp_proxy_tensors
+                    )
+                batch.input_ids = None
+                if self.pp_group.is_last_rank:
+                    self.update_cache_from_scheduler(batch, batch_result)
+                    batch_result.copy_done = self.device_module.Event()
             elif not batch.spec_algorithm.is_none():
                 is_verify_round = get_parallel().pp_size > 1 and not (
                     batch.forward_mode.is_extend() or batch.is_extend_in_batch

@@ -154,6 +154,8 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         return None
     fwd_batch = batch.copy()
     fwd_batch.req_pool_indices = batch.req_pool_indices.clone()
+    if batch.seq_lens_cpu is not None:
+        fwd_batch.seq_lens_cpu = batch.seq_lens_cpu.clone()
     return fwd_batch
 
 
@@ -1090,7 +1092,7 @@ class SchedulerPPMixin:
         # output ring, from the slot's send turn until the slot is processed.
         self._pp_local_outputs: Dict[int, Tuple[torch.Event, PPProxyTensors]] = {}
         self._pp_spec_relay = (
-            pp_spec_stable_rows_enabled()
+            (pp_spec_stable_rows_enabled() or self.spec_algorithm.is_clover())
             and get_parallel().pp_size > 1
             and not self.spec_algorithm.is_none()
         )
@@ -1462,6 +1464,21 @@ class SchedulerPPMixin:
                     packed = header_and_toks
                 return {"next_token_ids": packed}
 
+        if (
+            self._pp_spec_relay
+            and batch.spec_algorithm.is_clover()
+            and result.accept_lens is None
+            and result.next_verify_chain is not None
+        ):
+            # Pass 1 (CLOVER_DRAFT): relay drafted candidates back to every
+            # stage without emitting tokens or advancing seq_lens.
+            return {
+                "clover_draft_candidates": result.next_verify_chain.contiguous(),
+                "clover_draft_phase": torch.tensor(
+                    [1], dtype=torch.int64, device=self.device
+                ),
+            }
+
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
         }
@@ -1493,6 +1510,7 @@ class SchedulerPPMixin:
         if (
             draft_input is not None
             and not batch.spec_algorithm.is_dspark()
+            and not batch.spec_algorithm.is_clover()
             and draft_input.topk_p is not None
         ):
             tensor_dict["draft_topk_p"] = draft_input.topk_p.contiguous()
@@ -1749,6 +1767,41 @@ class SchedulerPPMixin:
                     logits_output = LogitsProcessorOutput(next_token_logits=None)
                 logits_output.auxiliary_device_output = auxiliary_output
 
+        if self._pp_spec_relay and "clover_draft_phase" in pp_outputs.tensors:
+            # Pass 1 (CLOVER_DRAFT) completed: transition batch.spec_info to
+            # CloverVerifyRelayInput carrying the last stage's drafted
+            # candidates so the next turn launches Pass 2 (CLOVER_VERIFY)
+            # without emitting tokens or advancing seq_lens.
+            from sglang.srt.speculative.clover_info import CloverVerifyRelayInput
+
+            fwd_batch = (
+                mb_metadata.fwd_batch if mb_metadata.fwd_batch is not None else batch
+            )
+            fwd_rids = [req.rid for req in fwd_batch.reqs]
+            live_rids = [req.rid for req in batch.reqs]
+            candidates = pp_outputs["clover_draft_candidates"].to(
+                device=self.device, dtype=torch.int64
+            )
+            relay = CloverVerifyRelayInput(
+                rids=fwd_rids,
+                candidates=candidates,
+                decode_tracking=fwd_batch.decode_tracking,
+            )
+            batch.spec_info = (
+                relay if live_rids == fwd_rids else relay.reindex(live_rids)
+            )
+            return GenerationBatchResult(
+                logits_output=None,
+                pp_hidden_states_proxy_tensors=None,
+                next_token_ids=None,
+                next_verify_chain=candidates,
+                speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
+                can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
+                fpm_timing=mb_metadata.fpm_timing,
+                forward_launch=mb_metadata.forward_launch,
+                unified_forward_done=mb_metadata.unified_forward_done,
+            )
+
         if self._pp_spec_relay and "spec_accept_lens" in pp_outputs.tensors:
             # PP+spec verify round. Relayed tensors align with the composition
             # that ran the forward (mb_metadata.fwd_batch snapshot); the live
@@ -1762,6 +1815,10 @@ class SchedulerPPMixin:
             new_seq_lens = pp_outputs["spec_new_seq_lens"]
             fwd_rids = [req.rid for req in fwd_batch.reqs]
             live_rids = [req.rid for req in batch.reqs]
+            if mb_metadata.forward_done is not None:
+                self.device_module.current_stream().wait_event(
+                    mb_metadata.forward_done
+                )
             self._pp_spec_commit_relayed_accept(
                 batch,
                 fwd_batch,
@@ -1791,7 +1848,28 @@ class SchedulerPPMixin:
                         merged, dtype=batch.seq_lens_cpu.dtype
                     )
                     batch.seq_lens_sum = int(sum(merged))
-            self._pp_spec_adopt_relayed_tree(batch, fwd_rids, pp_outputs)
+            if batch.spec_algorithm.is_clover():
+                from sglang.srt.speculative.clover_info import CloverDraftInput
+
+                bonus_tokens = pp_outputs["spec_bonus_tokens"].to(
+                    device=self.device, dtype=torch.int64
+                )
+                if live_rids == fwd_rids:
+                    batch.spec_info = CloverDraftInput.from_tokens(
+                        bonus_tokens, batch.seq_lens
+                    )
+                else:
+                    row_by_rid = {rid: i for i, rid in enumerate(fwd_rids)}
+                    take = torch.tensor(
+                        [row_by_rid[rid] for rid in live_rids],
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    batch.spec_info = CloverDraftInput.from_tokens(
+                        bonus_tokens[take], batch.seq_lens
+                    )
+            else:
+                self._pp_spec_adopt_relayed_tree(batch, fwd_rids, pp_outputs)
             output_result = GenerationBatchResult(
                 logits_output=logits_output,
                 pp_hidden_states_proxy_tensors=None,
@@ -1915,21 +1993,29 @@ class SchedulerPPMixin:
             # round with a token the model never emitted. The decode rounds
             # relay their own state, so the future_map stash is skipped.
             if batch.contains_last_prefill_chunk:
-                from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
+                if batch.spec_algorithm.is_clover():
+                    from sglang.srt.speculative.clover_info import CloverDraftInput
 
-                fwd_batch = (
-                    mb_metadata.fwd_batch
-                    if mb_metadata.fwd_batch is not None
-                    else batch
-                )
-                self._pp_spec_set_relay(
-                    batch,
-                    PPSpecRelayInput.degenerate(
-                        rids=[req.rid for req in fwd_batch.reqs],
-                        bonus_tokens=next_token_ids,
-                        num_draft_tokens=get_spec().speculative_num_draft_tokens,
-                    ),
-                )
+                    batch.spec_info = CloverDraftInput.from_tokens(
+                        next_token_ids.to(device=self.device, dtype=torch.int64),
+                        batch.seq_lens,
+                    )
+                else:
+                    from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
+
+                    fwd_batch = (
+                        mb_metadata.fwd_batch
+                        if mb_metadata.fwd_batch is not None
+                        else batch
+                    )
+                    self._pp_spec_set_relay(
+                        batch,
+                        PPSpecRelayInput.degenerate(
+                            rids=[req.rid for req in fwd_batch.reqs],
+                            bonus_tokens=next_token_ids,
+                            num_draft_tokens=get_spec().speculative_num_draft_tokens,
+                        ),
+                    )
         else:
             # PP rank 0 also relays into output_tokens_buf so the next iter's
             # resolve_forward_inputs finds these tokens for the decode portion
@@ -1975,6 +2061,16 @@ class SchedulerPPMixin:
     def _pp_process_batch_result(
         self: Scheduler, batch: ScheduleBatch, output_result: GenerationBatchResult
     ):
+        if (
+            self._pp_spec_relay
+            and batch.spec_algorithm.is_clover()
+            and output_result.next_token_ids is None
+            and output_result.next_verify_chain is not None
+        ):
+            # Pass 1 (CLOVER_DRAFT) relayed candidates only; retire the launch
+            # bookkeeping without emitting tokens or mutating KV/seq_lens.
+            self._on_step_processed(batch, output_result)
+            return
         self.process_batch_result(batch, output_result)
 
     def _pp_spec_commit_relayed_accept(
@@ -2020,8 +2116,17 @@ class SchedulerPPMixin:
         accept_index = accept_index.to(device)
         accept_lens = pp_outputs["spec_accept_lens"].to(device)
 
-        # The last stage already commits inside run_eagle_verify.
+        # The last stage already commits inside verify.
         if not self.pp_group.is_last_rank:
+            if (
+                fwd_batch.mamba_track_indices is None
+                and fwd_batch.decode_tracking is not None
+            ):
+                from sglang.srt.speculative.spec_utils import (
+                    prepare_mamba_track_for_verify,
+                )
+
+                prepare_mamba_track_for_verify(fwd_batch)
             commit_mamba_states_after_verify(
                 self.tp_worker,
                 fwd_batch,

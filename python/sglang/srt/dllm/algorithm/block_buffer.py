@@ -106,32 +106,90 @@ def apply_clover_penalties_to_slot_logits(
             else 0
         )
         req_logits = logits_fp32[t0:t1]
+        if req_logits.shape[0] == 0:
+            continue
         close_seen = False
 
         if committed_ids:
-            ids_t = torch.tensor(committed_ids, dtype=torch.long, device=device)
-            ids_t = ids_t[(ids_t >= 0) & (ids_t < vocab_size)]
-            if ids_t.numel() > 0:
-                if freq_pen != 0.0:
-                    uniq, cnts = ids_t.unique(return_counts=True)
-                    req_logits[:, uniq] -= cnts.float() * freq_pen
-                else:
-                    uniq = ids_t.unique()
-                if pres_pen != 0.0:
-                    req_logits[:, uniq] -= pres_pen
-                if rep_pen != 1.0:
-                    vals = req_logits[:, uniq]
-                    req_logits[:, uniq] = torch.where(
-                        vals < 0,
-                        vals * rep_pen,
-                        vals / rep_pen,
-                    )
-                if (
-                    think_bias != 0.0
-                    and default_think_end_token_id is not None
-                    and 0 <= default_think_end_token_id < vocab_size
-                ):
-                    close_seen = bool((uniq == default_think_end_token_id).any().item())
+            has_freq_pres_rep = (
+                freq_pen != 0.0 or pres_pen != 0.0 or rep_pen != 1.0
+            )
+            need_close_seen = (
+                think_bias != 0.0
+                and default_think_end_token_id is not None
+                and 0 <= default_think_end_token_id < vocab_size
+            )
+            if has_freq_pres_rep or need_close_seen:
+                ids_t = torch.tensor(committed_ids, dtype=torch.long, device=device)
+                ids_t = ids_t[(ids_t >= 0) & (ids_t < vocab_size)]
+                if ids_t.numel() > 0:
+                    if need_close_seen:
+                        if isinstance(committed_ids, (list, tuple, set)):
+                            close_seen = default_think_end_token_id in committed_ids
+                        else:
+                            close_seen = bool(
+                                (ids_t == default_think_end_token_id).any().item()
+                            )
+                    if has_freq_pres_rep:
+                        use_triton_penalty = (
+                            req_logits.is_cuda
+                            and req_logits.dtype == torch.float32
+                            and req_logits.ndim == 2
+                            and vocab_size > 0
+                            and req_logits.stride(1) == 1
+                        )
+                        if use_triton_penalty:
+                            from sglang.kernels.ops.sampling.clover_penalty import (
+                                clover_penalty,
+                            )
+
+                            additive = None
+                            if freq_pen != 0.0 or pres_pen != 0.0:
+                                additive = torch.zeros(
+                                    (vocab_size,),
+                                    dtype=torch.float32,
+                                    device=device,
+                                )
+                                if freq_pen != 0.0:
+                                    counts = torch.bincount(
+                                        ids_t, minlength=vocab_size
+                                    )
+                                    additive.sub_(counts.float() * freq_pen)
+                                    if pres_pen != 0.0:
+                                        additive.sub_(
+                                            (counts > 0).float() * pres_pen
+                                        )
+                                else:
+                                    additive.index_fill_(0, ids_t, -pres_pen)
+                            scaling = None
+                            if rep_pen != 1.0:
+                                scaling = torch.ones(
+                                    (vocab_size,),
+                                    dtype=torch.float32,
+                                    device=device,
+                                )
+                                scaling.index_fill_(0, ids_t, float(rep_pen))
+                            for row_start in range(0, req_logits.shape[0], 128):
+                                clover_penalty(
+                                    req_logits[row_start : row_start + 128],
+                                    additive,
+                                    scaling,
+                                )
+                        else:
+                            if freq_pen != 0.0:
+                                uniq, cnts = ids_t.unique(return_counts=True)
+                                req_logits[:, uniq] -= cnts.float() * freq_pen
+                            else:
+                                uniq = ids_t.unique()
+                            if pres_pen != 0.0:
+                                req_logits[:, uniq] -= pres_pen
+                            if rep_pen != 1.0:
+                                vals = req_logits[:, uniq]
+                                req_logits[:, uniq] = torch.where(
+                                    vals < 0,
+                                    vals * rep_pen,
+                                    vals / rep_pen,
+                                )
 
         if len_pen != 0.0 or think_bias != 0.0:
             # Position 1-indexed after committed response tokens, matching HF CloverPenaltyState.

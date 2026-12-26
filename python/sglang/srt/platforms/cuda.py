@@ -111,3 +111,21 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         supports_pynccl=True,
         supports_flashinfer=True,
     )
+
+    supported_speculative_algorithms: frozenset[str] = frozenset(
+        {
+            "EAGLE",
+            "EAGLE3",
+            "STANDALONE",
+            "FROZEN_KV_MTP",
+            "NGRAM",
+            "DFLASH",
+            "DSPARK",
+            "DFLY",
+            "UNO",
+            "CLOVER",
+        }
+    )
+
+    def supports_speculative_algorithm(self, algorithm: str) -> bool:
+        return algorithm.upper() in self.supported_speculative_algorithms

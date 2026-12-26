@@ -639,17 +639,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Captures the per-replay attention-metadata prep into a small CUDA
         # graph; see metadata_glue_graph.py for the correctness contract.
-        # Force-off for DFlash-family spec: verify installs host-fed fast
-        # plans (sync-free begin_forward that recomputes plan inputs on the
+        # Force-off for DFlash-family and Clover spec: verify installs host-fed
+        # fast plans (sync-free begin_forward that recomputes plan inputs on the
         # host every replay), and capturing one freezes the capture-time
         # plan — drafts go stale and accept length collapses to ~1.
         enable_metadata_glue = envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
-        if enable_metadata_glue and model_runner.spec_algorithm.is_dflash_family():
+        if enable_metadata_glue and (
+            model_runner.spec_algorithm.is_dflash_family()
+            or model_runner.spec_algorithm.is_clover()
+        ):
             logger.warning(
                 "SGLANG_ENABLE_METADATA_GLUE_GRAPH is incompatible with "
-                "DFlash-family speculative decoding (host-fed fast verify "
-                "plans must re-run on the host every replay); disabling the "
-                "metadata glue graph."
+                "DFlash-family and Clover speculative decoding (host-fed fast "
+                "verify plans must re-run on the host every replay); disabling "
+                "the metadata glue graph."
             )
             enable_metadata_glue = False
         self._metadata_glue = (
@@ -972,7 +975,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # replay only uniform-width pure zero-write ACTIVE decode steps (no prefill,
         # no dummy-block mask, no TO_CACHE KV/SSM commit). All other steps fall back
         # cleanly to eager execution.
-        if self.is_dllm and self.dllm_config.block_causal_attn_enabled:
+        if (
+            self.is_dllm
+            and self.dllm_config is not None
+            and self.dllm_config.block_causal_attn_enabled
+        ):
             is_hybrid = getattr(self, "_is_hybrid_ssm", None)
             if is_hybrid is None:
                 from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
@@ -1219,7 +1226,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         seq_lens = _slot("seq_lens")
         seq_lens_cpu = _slot("seq_lens_cpu")
         out_cache_loc = _slot("out_cache_loc")
-        if self.is_dllm and self.dllm_config.horizontal_pp_enabled:
+        if (
+            self.is_dllm
+            and self.dllm_config is not None
+            and self.dllm_config.horizontal_pp_enabled
+        ):
             out_cache_loc.fill_(-1)
         positions = _slot("positions")
         encoder_lens = (
@@ -1903,6 +1914,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         if (
             self.is_dllm
+            and self.dllm_config is not None
             and self.dllm_config.horizontal_pp_enabled
             and padded_num_tokens > raw_num_token
         ):
@@ -2359,6 +2371,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     else CaptureHiddenMode.FULL
                 ),
                 ragged_verify_layout=ragged_verify_layout,
+            )
+
+        elif self.model_runner.spec_algorithm.is_clover():
+            from sglang.srt.speculative.clover_info import CloverVerifyInput
+
+            spec_info = CloverVerifyInput(
+                draft_token=None,
+                positions=None,
+                draft_token_num=self.captured_req_width,
             )
 
         elif self.model_runner.spec_algorithm.is_ngram():

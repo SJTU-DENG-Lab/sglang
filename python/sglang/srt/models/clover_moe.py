@@ -119,7 +119,7 @@ class CloverRouterGate(ReplicatedLinear):
     def forward(self, x):
         logits, bias = super().forward(x)
         blk_sz = self.preview_block_size
-        if blk_sz is not None and x.shape[0] % blk_sz == 0:
+        if blk_sz is not None and x.shape[0] > 0 and x.shape[0] % blk_sz == 0:
             mask = self.preview_block_mask
             if mask is None or all(mask):
                 logits = block_coreset(logits, blk_sz, self.top_k, self.top_p)
@@ -174,16 +174,29 @@ class CloverSparseMoeBlock(Qwen2MoeSparseMoeBlock):
             and not getattr(forward_batch, "dllm_is_pure_prefill", False)
         ):
             return super().forward(hidden_states, forward_batch, defer_finalize)
-        # Under Multi-Block MBD and Horizontal Async Block-PP, every token sequence
-        # is a multiple of dllm_block_size; apply coreset only to ACTIVE preview blocks
-        # (never to TO_CACHE causal commit blocks).
-        blk_sz = int(
-            getattr(forward_batch, "dllm_block_size", 0) or self.default_block_size
+        # Under Clover AR-Verify preview, CloverPreviewInput carries the exact
+        # per-request draft width (e.g. 4/8/16/32) so sub-block widths never
+        # coalesce across adjacent requests. Under Multi-Block MBD and Horizontal
+        # Async Block-PP, every token sequence is a multiple of dllm_block_size;
+        # apply coreset only to ACTIVE preview blocks (never to TO_CACHE blocks).
+        spec_info = getattr(forward_batch, "spec_info", None)
+        raw_spec_width = getattr(spec_info, "num_tokens_per_req", None)
+        spec_width = (
+            int(raw_spec_width)
+            if isinstance(raw_spec_width, int) and raw_spec_width > 0
+            else 0
         )
-        if hidden_states.shape[0] % blk_sz != 0:
+        if spec_width > 0:
+            blk_sz = spec_width
+        else:
+            blk_sz = int(
+                getattr(forward_batch, "dllm_block_size", 0) or self.default_block_size
+            )
+        if blk_sz <= 0 or hidden_states.shape[0] % blk_sz != 0:
             blk_sz = hidden_states.shape[0] // max(1, forward_batch.batch_size)
-        # CUDA-Graph-captured pure-ACTIVE path: every block is ACTIVE preview.
-        if getattr(forward_batch, "can_run_decode_cuda_graph", False):
+        # Clover AR-Verify preview or CUDA-Graph-captured pure-ACTIVE path:
+        # every block is ACTIVE preview.
+        if spec_width > 0 or getattr(forward_batch, "can_run_decode_cuda_graph", False):
             self.gate.preview_block_size = blk_sz
             self.gate.preview_block_mask = None
             try:
@@ -192,9 +205,13 @@ class CloverSparseMoeBlock(Qwen2MoeSparseMoeBlock):
                 self.gate.preview_block_size = None
                 self.gate.preview_block_mask = None
         to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
-        ext_lens = forward_batch.extend_seq_lens_cpu
+        ext_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
         preview_mask: Optional[list[bool]] = None
-        if to_cache_lens is not None and ext_lens is not None and any(tc > 0 for tc in to_cache_lens):
+        if (
+            to_cache_lens is not None
+            and ext_lens is not None
+            and any(tc > 0 for tc in to_cache_lens)
+        ):
             preview_mask = []
             for el, tc in zip(ext_lens, to_cache_lens):
                 n_blks = int(el) // blk_sz
@@ -496,6 +513,56 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                 cg_b2r,
                 backend.forward_metadata.clover_cg_block_prev_blk,
                 backend.forward_metadata.clover_cg_cu_blocks,
+                None,
+                None,
+                None,
+                None,
+                unmasked_roll_mask=None,
+            )
+
+        # Clover AR-Verify eager R=1 preview fast path (CloverPreviewInput, no
+        # server_args.dllm_algorithm): zero .tolist() syncs, directly routes R=1
+        # to our SM80+ clover_multiblock_conv_triton + clover_multiblock_gdn_triton.
+        spec_info = getattr(forward_batch, "spec_info", None)
+        raw_spec_width = getattr(spec_info, "num_tokens_per_req", None)
+        spec_width = (
+            int(raw_spec_width)
+            if isinstance(raw_spec_width, int) and raw_spec_width > 0
+            else 0
+        )
+        if spec_width > 0:
+            num_reqs = seq_len // spec_width
+            cache_key = ("clover_spec", seq_len, spec_width)
+            cached = getattr(forward_batch, "_clover_preview_meta_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                cu_blocks, block_to_req, block_prev_blk, valid_mask = cached[1]
+            else:
+                cu_blocks = torch.arange(
+                    num_reqs + 1, dtype=torch.int32, device=device
+                )
+                block_to_req = torch.arange(
+                    num_reqs, dtype=torch.int32, device=device
+                )
+                block_prev_blk = torch.full(
+                    (num_reqs,), -1, dtype=torch.int32, device=device
+                )
+                valid_mask = torch.ones(seq_len, dtype=torch.bool, device=device)
+                forward_batch._clover_preview_meta_cache = (
+                    cache_key,
+                    (cu_blocks, block_to_req, block_prev_blk, valid_mask),
+                )
+            return self._run_zero_write_preview(
+                mixed_qkv,
+                a,
+                b,
+                conv_states,
+                ssm_states,
+                cache_indices[:num_reqs],
+                spec_width,
+                valid_mask,
+                block_to_req,
+                block_prev_blk,
+                cu_blocks,
                 None,
                 None,
                 None,
@@ -1007,7 +1074,7 @@ class CloverAttentionDecoderLayer(nn.Module):
             )
             if is_preview:
                 to_cache_lens = getattr(forward_batch, "dllm_to_cache_lens_cpu", None)
-                ext_lens = forward_batch.extend_seq_lens_cpu
+                ext_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
                 if (
                     to_cache_lens is not None
                     and ext_lens is not None
@@ -1155,7 +1222,10 @@ class CloverMoeModelLM(nn.Module):
         params = dict(self.named_parameters())
         loaded = set()
         loaded_shards = {}
-        is_pp = not (self.pp_group.is_first_rank and self.pp_group.is_last_rank)
+        pp_group = getattr(self, "pp_group", None)
+        is_pp = pp_group is not None and not (
+            pp_group.is_first_rank and pp_group.is_last_rank
+        )
 
         def load_expert(name, weight, expert_id, shard_id):
             if name not in params:

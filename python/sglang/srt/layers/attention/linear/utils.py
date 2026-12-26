@@ -15,7 +15,18 @@ if TYPE_CHECKING:
 
 
 def pp_spec_stable_rows_enabled() -> bool:
-    return envs.SGLANG_ENABLE_PP_SPEC.get()
+    if envs.SGLANG_ENABLE_PP_SPEC.get():
+        return True
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        if get_parallel().pp_size > 1:
+            algo = get_spec().speculative_algorithm
+            if algo is not None and algo.upper() == "CLOVER":
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def kda_replayssm_verify_commits_in_place(draft_token_num: int) -> bool:

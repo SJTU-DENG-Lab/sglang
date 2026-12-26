@@ -330,6 +330,9 @@ class TritonAttnBackend(AttentionBackend):
         self.target_verify_num_tokens_per_req = model_runner.decode_num_tokens_per_req()
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.topk = get_spec().speculative_eagle_topk or 0
+        self.is_clover = bool(
+            getattr(model_runner.spec_algorithm, "is_clover", lambda: False)()
+        )
         # Split-KV verify is bit-equivalent only for a pure-causal chain (topk==1)
         # and runs on gfx95 and CUDA (its HIP-only launch kwargs are gated inside
         # verify_splitkv.py); else fall back to extend_attention_fwd. On CUDA that
@@ -971,16 +974,31 @@ class TritonAttnBackend(AttentionBackend):
         mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
         return qo_indptr, kv_indptr, custom_mask, mask_indptr
 
+    def _resolve_dllm_width(
+        self, spec_info: Optional[SpecInput] = None
+    ) -> Optional[int]:
+        if spec_info is not None and spec_info.num_tokens_per_req > 0:
+            return int(spec_info.num_tokens_per_req)
+        if self.dllm_req_width:
+            return int(self.dllm_req_width)
+        if self.dllm_block_size:
+            return int(self.dllm_block_size)
+        dllm_cfg = getattr(self, "dllm_config", None)
+        if dllm_cfg is not None:
+            return int(dllm_cfg.block_size)
+        return None
+
     def _update_dllm_buffers(
         self,
         plan: IterationIds,
         bs: int,
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
+        spec_info: Optional[SpecInput] = None,
     ):
         # The current canvas is passed as dense K/V to extend attention. The
         # paged read stream must contain only the already encoded context.
-        req_width = self.dllm_req_width or self.dllm_block_size
+        req_width = self._resolve_dllm_width(spec_info)
         prefix_lens = (seq_lens[:bs] - req_width).clamp_min(0)
         self.qo_indptr[: bs + 1] = torch.arange(
             0,
@@ -1403,8 +1421,26 @@ class TritonAttnBackend(AttentionBackend):
 
         dllm_block_causal = bool(getattr(forward_batch, "dllm_block_causal", False))
         dllm_block_size = int(getattr(forward_batch, "dllm_block_size", 0) or 0)
-        if dllm_block_causal and dllm_block_size <= 0 and self.dllm_block_size:
-            dllm_block_size = int(self.dllm_block_size)
+        # Backend subclasses with a private dllm_config (e.g. CloverPreviewTritonBackend
+        # when server_args.dllm_algorithm is None) run every DLLM_EXTEND as a zero-write
+        # block-causal preview even in eager mode.
+        is_private_dllm_preview = (
+            forward_batch.forward_mode.is_dllm_extend()
+            and getattr(self, "dllm_config", None) is not None
+        )
+        if is_private_dllm_preview and not dllm_block_causal:
+            dllm_block_causal = bool(
+                self.dllm_block_causal_graph
+                or self.dllm_config.block_causal_attn_enabled
+            )
+        if dllm_block_causal and dllm_block_size <= 0:
+            resolved_blk = (
+                self._resolve_dllm_width(spec_info)
+                if is_private_dllm_preview
+                else self.dllm_block_size
+            )
+            if resolved_blk:
+                dllm_block_size = int(resolved_blk)
         dllm_valid_extend_lens = (
             getattr(forward_batch, "dllm_valid_extend_lens", None)
             if dllm_block_causal
@@ -1412,6 +1448,7 @@ class TritonAttnBackend(AttentionBackend):
         )
         dllm_skip_all_kv_write = bool(
             getattr(forward_batch, "dllm_skip_all_kv_write", False)
+            or (is_private_dllm_preview and self.dllm_zero_write_graph)
         )
         dllm_has_negative_write_loc = bool(
             getattr(forward_batch, "dllm_has_negative_write_loc", False)
@@ -1537,8 +1574,14 @@ class TritonAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             # The DCP window verify packs no rail (2.25 GiB a rank for K3.1's draft).
+            # At most (kv_indptr.shape[0] - 1) sequences can be packed into kv_indptr,
+            # so capping rail_tokens avoids multi-GB over-allocation when
+            # max_num_tokens = max_bs * width (e.g. Clover width=32, max_kv_len=131072).
+            max_seqs = self.kv_indptr.shape[0] - 1
             rail_tokens = (
-                0 if self.mla_dcp_window_verify is not None else max_num_tokens
+                0
+                if self.mla_dcp_window_verify is not None
+                else min(max_num_tokens, max_seqs)
             )
             self.cuda_graph_kv_indices = torch.zeros(
                 (rail_tokens * self.max_kv_len),
@@ -1550,8 +1593,15 @@ class TritonAttnBackend(AttentionBackend):
 
         # Layout is draft * (seq_len + draft) per request (seq_mask_len cumsum
         # below) -- the same bound the shared sizing covers. Read as uint8.
+        # Clover verify is pure-causal (custom_mask=None) and private preview
+        # backends never verify, so skip allocating an unused FULL_MASK buffer.
+        skip_verify_mask = (
+            self.is_draft_runner
+            or self.is_clover
+            or getattr(self, "dllm_config", None) is not None
+        )
         self._verify_mask = maybe_create_verify_mask(
-            is_draft_runner=self.is_draft_runner,
+            is_draft_runner=skip_verify_mask,
             skip_prefill=self.skip_prefill,
             max_bs=max_bs,
             max_kv_len=self.max_kv_len,
@@ -1662,8 +1712,20 @@ class TritonAttnBackend(AttentionBackend):
                 windows=self._graph_window_rails(bs, out_cache_locs, with_offsets=True),
             )
         elif forward_mode.is_dllm_extend():
-            req_width = self.dllm_req_width or self.dllm_block_size
-            blk_sz = max(1, int(self.dllm_block_size or 32))
+            req_width = self._resolve_dllm_width(spec_info)
+            blk_sz = max(
+                1,
+                int(
+                    self.dllm_block_size
+                    or (
+                        self.dllm_config.block_size
+                        if getattr(self, "dllm_config", None) is not None
+                        else 0
+                    )
+                    or req_width
+                    or 32
+                ),
+            )
             cg_max_prefix = 0
             if os.environ.get("SGLANG_DLLM_CG_SPLIT_KV", "0") == "1":
                 num_q_blks = max(1, int(req_width or blk_sz) // blk_sz)
@@ -1686,7 +1748,7 @@ class TritonAttnBackend(AttentionBackend):
                     bs, out_cache_locs, with_offsets=False
                 ),
                 dllm_block_causal=self.dllm_block_causal_graph,
-                dllm_block_size=int(self.dllm_block_size or 0),
+                dllm_block_size=blk_sz,
                 dllm_skip_all_kv_write=self.dllm_zero_write_graph,
                 dllm_has_negative_write_loc=self.dllm_horizontal_pp_graph,
                 dllm_max_prefix_len=cg_max_prefix,
@@ -1743,7 +1805,9 @@ class TritonAttnBackend(AttentionBackend):
                 plan, bs, seq_lens, spec_info, req_pool_indices
             )
         elif forward_mode.is_dllm_extend():
-            self._update_dllm_buffers(plan, bs, seq_lens, req_pool_indices)
+            self._update_dllm_buffers(
+                plan, bs, seq_lens, req_pool_indices, spec_info=spec_info
+            )
         elif forward_mode.is_draft_extend_v2():
             self._update_draft_extend_buffers(
                 plan, bs, seq_lens, forward_mode, spec_info, req_pool_indices
@@ -1754,6 +1818,9 @@ class TritonAttnBackend(AttentionBackend):
             )
 
     def get_cuda_graph_seq_len_fill_value(self):
+        dllm_cfg = getattr(self, "dllm_config", None)
+        if dllm_cfg is not None:
+            return dllm_cfg.block_size
         return 1
 
     @property
@@ -2343,12 +2410,14 @@ class TritonAttnBackend(AttentionBackend):
         if (
             verify_fwd is not None
             and score_mod is None
+            and not return_lse
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
-                # the grouped-head kernel reads the draft rows through their strides
-                k if self.use_verify_shared_kv else k.contiguous(),
-                v if self.use_verify_shared_kv else v.contiguous(),
+                # Both verify_shared_kv_fwd and verify_splitkv_fwd read draft rows
+                # through their (0, 1) strides as long as the head-dim stride is 1.
+                k if (self.use_verify_shared_kv or k.stride(-1) == 1) else k.contiguous(),
+                v if (self.use_verify_shared_kv or v.stride(-1) == 1) else v.contiguous(),
                 o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                 self.kv_layers.read(layer.layer_id).key(),
                 self.kv_layers.read(layer.layer_id).value(),

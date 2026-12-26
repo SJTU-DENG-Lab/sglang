@@ -341,6 +341,23 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
             f"SGLANG_ENABLE_PP_SPEC does not support {cfg.speculative_algorithm} "
             "PD prefill"
         )
+    elif cfg.speculative_algorithm is not None and (
+        cfg.speculative_algorithm.upper() == "CLOVER"
+    ):
+        assert cfg.disaggregation_mode == "null", (
+            "Pipeline parallel CLOVER is not compatible with --disaggregation-mode"
+        )
+        assert not cfg.speculative_adaptive, (
+            "Pipeline parallel CLOVER is not compatible with --speculative-adaptive"
+        )
+        assert not attn_dp_enabled_of(cfg), (
+            "Pipeline parallel CLOVER is not compatible with attention DP "
+            "(--attn-dp-size)"
+        )
+        assert not cfg.enable_return_routed_experts, (
+            "Pipeline parallel CLOVER is not compatible with "
+            "--enable-return-routed-experts"
+        )
     elif cfg.speculative_algorithm is not None:
         assert (
             cfg.speculative_algorithm.upper() == "EAGLE"

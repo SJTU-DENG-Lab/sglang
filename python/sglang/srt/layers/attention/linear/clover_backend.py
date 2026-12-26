@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Clover GDN linear-attention backend supporting Multi-Block MBD & Async Block-PP."""
+"""Clover GDN linear-attention backend supporting AR-Verify, Multi-Block MBD, & Async Block-PP."""
 
 from __future__ import annotations
 
@@ -7,16 +7,35 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+    fused_qkv_split_gdn_prefill,
+)
+from sglang.kernels.ops.mamba.clover_verify_conv import (
+    clover_parallel_causal_conv,
+    supports_clover_parallel_causal_conv,
+)
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+    FlashInferGDNKernel,
+)
+from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+from sglang.srt.layers.attention.linear.utils import (
+    pp_spec_stable_rows_enabled,
+    select_verify_intermediate_state_indices,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.spec_info import SpecInputType
 
 
 class CloverGDNAttnBackend(GDNAttnBackend):
-    """GDN backend specialized for Clover-35B-A3B Multi-Block & Async PP serving.
+    """GDN backend specialized for Clover-35B-A3B dual-mode serving.
 
     Supports:
+    - Self-speculative AR-Verify (`SpecInputType.CLOVER_VERIFY`) via parallel
+      causal conv1d snapshots + Triton/FlashInfer GDN target_verify
+    - Self-speculative preview (`DLLM_EXTEND` with `CloverPreviewInput`, R=1)
+      and pure BD / Vertical Multi-Block BD-GDN (ragged block counts per request)
     - Pure prefill / TO_CACHE causal commit via inherited ``GDNAttnBackend``
-    - Vertical Multi-Block BD-GDN (ragged block counts per request)
     - Horizontal Async Block-PP via optional stage-local ``frontier_ring``
     """
 
@@ -25,6 +44,7 @@ class CloverGDNAttnBackend(GDNAttnBackend):
         self._dllm_graph_block_size: int = 32
         self._dllm_graph_req_width: int = 32
         self._dllm_graph_slots_per_req: int = 1
+        self._is_clover_spec: bool = False
         # Static preallocated buffers for CUDA-Graph-captured pure-ACTIVE BD-GDN preview.
         self._cg_cu_blocks: Optional[torch.Tensor] = None
         self._cg_block_to_req: Optional[torch.Tensor] = None
@@ -36,11 +56,28 @@ class CloverGDNAttnBackend(GDNAttnBackend):
     def init_cuda_graph_state(self, max_bs, max_num_tokens):
         super().init_cuda_graph_state(max_bs, max_num_tokens)
         req_width = max(1, max_num_tokens // max(1, max_bs))
-        blk_sz = int(
-            getattr(self._model_runner.model_config.hf_config, "block_size", 32) or 32
+        spec_alg = getattr(self._model_runner, "spec_algorithm", None)
+        is_clover_spec = (
+            spec_alg is not None
+            and hasattr(spec_alg, "is_clover")
+            and spec_alg.is_clover() is True
         )
-        if req_width < blk_sz or req_width % blk_sz != 0:
+        dllm_config = getattr(self._model_runner, "dllm_config", None)
+        self._is_clover_spec = is_clover_spec and dllm_config is None
+        if self._is_clover_spec:
             blk_sz = req_width
+        else:
+            hf_config = getattr(
+                getattr(self._model_runner, "model_config", None), "hf_config", None
+            )
+            raw_blk = getattr(hf_config, "block_size", None)
+            blk_sz = (
+                int(raw_blk)
+                if isinstance(raw_blk, int) and raw_blk > 0
+                else req_width
+            )
+            if req_width < blk_sz or req_width % blk_sz != 0:
+                blk_sz = req_width
         slots_per_req = max(1, req_width // blk_sz)
         self._dllm_graph_block_size = blk_sz
         self._dllm_graph_req_width = req_width
@@ -106,10 +143,11 @@ class CloverGDNAttnBackend(GDNAttnBackend):
         slots = slots[slots >= 0].to(torch.long)
         if slots.numel() == 0:
             return
-        linear_layers = getattr(
-            self._model_runner.model_config.hf_config, "linear_layer_ids", None
+        hf_config = getattr(
+            getattr(self._model_runner, "model_config", None), "hf_config", None
         )
-        if not linear_layers:
+        linear_layers = getattr(hf_config, "linear_layer_ids", None)
+        if not isinstance(linear_layers, (list, tuple)) or not linear_layers:
             return
         for lid in linear_layers:
             try:
@@ -150,6 +188,7 @@ class CloverGDNAttnBackend(GDNAttnBackend):
         ragged_verify_layout=None,
     ):
         preview = forward_mode.is_dllm_extend()
+        # Preview offsets span whole blocks, and padded rows carry the -1 sentinel.
         metadata = super()._replay_metadata(
             bs,
             req_pool_indices,
@@ -167,7 +206,11 @@ class CloverGDNAttnBackend(GDNAttnBackend):
                 * self._dllm_graph_req_width
             )
             self._attach_clover_cg_metadata(metadata, bs)
-            if not in_capture and seq_lens_cpu is not None:
+            if (
+                not in_capture
+                and not self._is_clover_spec
+                and seq_lens_cpu is not None
+            ):
                 live_n = bs - int(num_padding or 0)
                 req_w = self._dllm_graph_req_width
                 zero_rows = [
@@ -180,6 +223,112 @@ class CloverGDNAttnBackend(GDNAttnBackend):
                         metadata.mamba_cache_indices, zero_rows
                     )
         return metadata
+
+    def forward_extend(self, layer, forward_batch, mixed_qkv, a, b, **kwargs):
+        spec = forward_batch.spec_info
+        if not (
+            forward_batch.forward_mode.is_target_verify()
+            and spec is not None
+            and spec.spec_input_type == SpecInputType.CLOVER_VERIFY
+            and isinstance(
+                self.kernel_dispatcher.verify_kernel,
+                (TritonGDNKernel, FlashInferGDNKernel),
+            )
+            and mixed_qkv.is_cuda
+            and mixed_qkv.dtype == torch.bfloat16
+            and spec.draft_token_num in (16, 32)
+            and self.mis_metadata is None
+            and self.forward_metadata.retrieve_parent_token is None
+        ):
+            return super().forward_extend(
+                layer, forward_batch, mixed_qkv, a, b, **kwargs
+            )
+        cache = self.state_layer_cache(layer.layer_id)
+        width = spec.draft_token_num
+        batch_size = mixed_qkv.shape[0] // width
+        packed = mixed_qkv.view(batch_size, width, -1)
+        conv = cache.conv[0]
+        windows = (
+            cache.intermediate_conv_window[0]
+            if cache.intermediate_conv_window is not None
+            else None
+        )
+        state = cache.temporal
+        snapshots = cache.intermediate_ssm
+        if not (
+            snapshots is not None
+            and windows is not None
+            and snapshots.shape[1] == width
+            and supports_clover_parallel_causal_conv(
+                packed.transpose(1, 2), conv, layer.conv_weights, windows
+            )
+        ):
+            return super().forward_extend(
+                layer, forward_batch, mixed_qkv, a, b, **kwargs
+            )
+        slots = self.forward_metadata.mamba_cache_indices[:batch_size]
+        snapshot_slots = select_verify_intermediate_state_indices(
+            self.verify_intermediate_state_indices,
+            forward_batch.req_pool_indices,
+            lambda: slots >= 0,
+            self.req_to_token_pool.size,
+            self.forward_metadata.verify_scratch_rows,
+        )[:batch_size]
+        packed = clover_parallel_causal_conv(
+            packed.transpose(1, 2),
+            conv,
+            layer.conv_weights,
+            layer.bias,
+            layer.activation,
+            conv_state_indices=slots,
+            intermediate_conv_window=windows,
+            intermediate_state_indices=snapshot_slots,
+        ).transpose(1, 2)
+        # The Triton recurrence takes strided Q, K, and V views without a split kernel.
+        if isinstance(self.kernel_dispatcher.verify_kernel, TritonGDNKernel):
+            query, key, value = packed.split(
+                [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+            )
+            query = query.reshape(
+                1, batch_size * width, layer.num_q_heads, layer.head_q_dim
+            )
+            key = key.reshape(
+                1, batch_size * width, layer.num_k_heads, layer.head_k_dim
+            )
+            value = value.reshape(
+                1, batch_size * width, layer.num_v_heads, layer.head_v_dim
+            )
+        else:
+            query, key, value = fused_qkv_split_gdn_prefill(
+                packed.reshape(batch_size * width, -1),
+                layer.num_q_heads,
+                layer.num_k_heads,
+                layer.num_v_heads,
+                layer.head_q_dim,
+                layer.head_k_dim,
+                layer.head_v_dim,
+            )
+        return self.kernel_dispatcher.target_verify(
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            q=query,
+            k=key,
+            v=value,
+            a=a,
+            b=b,
+            ssm_states=state,
+            cache_indices=slots,
+            query_start_loc=self.forward_metadata.query_start_loc,
+            intermediate_states_buffer=snapshots,
+            intermediate_state_indices=snapshot_slots,
+            cache_steps=width,
+            retrieve_parent_token=None,
+            stable_rows=pp_spec_stable_rows_enabled(),
+            arena_scratch_rows=self.state_pool.verify_scratch_by_request_unit,
+            arena_indices=self._arena_verify_indices(
+                layer.layer_id, slots, snapshot_slots, width
+            ),
+        )
 
     def get_frontier_ring_tensors(
         self, layer_id: int

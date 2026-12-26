@@ -628,5 +628,8 @@ POSITIONAL_FIELD_ORDER = (
     "mscclpp_mode",
     "mscclpp_ep_layout",
     "disable_flash_rebalance",
+    "speculative_clover_accept_rule",
+    "speculative_clover_accept_ratio",
+    "speculative_clover_accept_delta",
 )
 # fmt: on
